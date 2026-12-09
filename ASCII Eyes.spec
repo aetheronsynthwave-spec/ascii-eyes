@@ -5,7 +5,7 @@ a = Analysis(
     ['ascii_eyes.py'],
     pathex=[],
     binaries=[],
-    datas=[],
+    datas=[('ascii_eyes.py', '.')],        # its own source, for the code window
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},

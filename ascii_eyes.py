@@ -38,6 +38,7 @@ import ctypes.wintypes as wt
 import math
 import os
 import random
+import re
 import subprocess
 import sys
 import time
@@ -1602,6 +1603,52 @@ GPU_THEME_ORDER = list(GPU_THEMES)
 TO_GPU_THEME = {"carmine": "crimson"}           # old CPU theme names -> GPU ones
 TO_CPU_THEME = {"amethyst": "azure", "noir": "azure"}
 
+# --- scrolling code window ---------------------------------------------------
+CODE_POSITIONS = ["Off", "Left", "Right", "Middle", "Everywhere"]
+CODE_TEX_W = 256                                 # characters per line kept
+_CODE_KEYWORDS = set("""def class return if elif else for while in not and or is import from as try
+except finally with lambda yield None True False pass break continue global raise self float vec2
+vec3 vec4 int bool uniform void const sampler2D""".split())
+_CODE_TOKEN = re.compile(r"(#.*$|//.*$)|(\"[^\"]*\"|'[^']*')|(\b\d+\.?\d*\b)|([A-Za-z_]\w*)")
+
+
+def code_source():
+    """The program's own source (bundled into the .exe), else the shader."""
+    for path in (os.path.join(getattr(sys, "_MEIPASS", ""), "ascii_eyes.py"), os.path.abspath(__file__)):
+        try:
+            with open(path, encoding="utf-8") as f:
+                return f.read()
+        except OSError:
+            pass
+    return FRAG_SHADER
+
+
+def code_texture():
+    """Rows of (character, colour class) bytes; row 0 is the window title."""
+    lines = [ln.replace("\t", "    ").rstrip() for ln in code_source().splitlines()] or [""]
+    arr = np.zeros((len(lines) + 1, CODE_TEX_W, 2), np.uint8)
+    arr[:, :, 0] = 32
+    title = "ascii_eyes.py"
+    arr[0, :len(title), 0] = np.frombuffer(title.encode(), np.uint8)
+    for y, ln in enumerate(lines, 1):
+        ln = ln[:CODE_TEX_W]
+        raw = np.frombuffer(ln.encode("ascii", "replace"), np.uint8)
+        arr[y, :len(raw), 0] = raw
+        for m in _CODE_TOKEN.finditer(ln):       # tiny syntax highlighter
+            if m.group(1):
+                cls = 2
+            elif m.group(2):
+                cls = 3
+            elif m.group(3):
+                cls = 4
+            elif m.group(4) in _CODE_KEYWORDS:
+                cls = 1
+            else:
+                continue
+            arr[y, m.start():m.end(), 1] = cls * 50
+    return np.ascontiguousarray(arr)
+
+
 # --- user settings (edited from the + button's settings window) -------------
 COLOR_KEYS = [("bg", "Background"), ("skin", "Skin and brow"), ("sclera", "Eye white"),
               ("vein", "Veins"), ("iris", "Iris"), ("deep", "Iris shadow"),
@@ -1612,7 +1659,7 @@ PUPILS = ["Theme default", "Round", "Star", "Slit"]
 def default_settings():
     return {"colors": {}, "mono": None, "pupil": None, "vignette": VIGNETTE, "eye_scale": 1.0,
             "gaze_speed": GAZE_SPEED, "fps": GPU_FPS, "hunter": HUNTER_EYES, "show_plus": True,
-            "shape_reset": 0}
+            "shape_reset": 0, "code_window": "Off", "code_speed": 8.0}
 
 
 def settings_file():
@@ -1664,6 +1711,10 @@ FRAG_SHADER = r"""
 uniform vec2 uRes, uCell, uGaze, uLight, uCornerI, uCornerO;
 uniform vec4 uLid;   // upper height, lower height, upper peak, lower peak
 uniform vec4 uPlus;  // settings button: centre x, y (pixels), radius, hover
+uniform vec4 uCodeRect;          // code window, pixels (x0, y0, x1, y1), y down
+uniform vec2 uCodeSize;          // code texture: characters per line, lines
+uniform float uCodeMode, uCodeSpeed;   // 0 off 1 left 2 right 3 middle 4 everywhere; lines/s
+uniform sampler2D uAscii, uCode;
 uniform float uScale, uTime, uOpen, uPupil, uGlitch, uGlyphs, uPupilShape, uPrism, uLit, uTilt, uMono, uVig, uHunter;
 uniform sampler2D uAtlas;
 uniform vec3 cBg, cSkin, cSclera, cVein, cDeep, cIris, cHi, cGlint;
@@ -1959,6 +2010,88 @@ vec3 shade(vec2 p, vec2 cell) {
     return mix(col, eye, inside);
 }
 
+
+// ---------------------------------------------------------- code window --
+float codeGlyph(float code, vec2 lc) {
+    if (code < 33.0 || code > 126.0) return 0.0;
+    return texture2D(uAscii, vec2((code - 32.0 + lc.x) / 96.0, lc.y)).r;
+}
+
+vec2 codeAt(float col, float line) {           // (character, colour class)
+    if (col < 0.0 || col >= uCodeSize.x) return vec2(32.0, 0.0);
+    vec4 t = texture2D(uCode, vec2((col + 0.5) / uCodeSize.x, (line + 0.5) / uCodeSize.y));
+    return vec2(floor(t.r * 255.0 + 0.5), floor(t.a * 255.0 / 50.0 + 0.5));
+}
+
+vec3 codeInk(float cls) {
+    vec3 c = cSclera * 0.80;                    // plain code
+    if (cls == 1.0) c = mix(cIris, cHi, 0.45) * 1.25;   // keywords
+    else if (cls == 2.0) c = cVein * 1.2 + 0.06;        // comments
+    else if (cls == 3.0) c = cHi * 0.95;                // strings
+    else if (cls == 4.0) c = cGlint * 0.85;             // numbers
+    if (uMono > 0.5) c = vec3(dot(c, vec3(0.299, 0.587, 0.114)) * 1.08);
+    return c;
+}
+
+vec3 codeWindow(vec2 fc, vec3 outc, float eyeLum) {
+    float nl = max(1.0, uCodeSize.y - 1.0);
+    if (uCodeMode > 3.5) {                      // everywhere: code behind the eye
+        if (eyeLum >= 0.035) return outc;
+        float cx = floor(fc.x / uCell.x);
+        float blk = floor(cx / 96.0);           // columns of code, each its own speed
+        float spd = uCodeSpeed * (0.6 + 0.8 * hash(vec2(blk, 3.1)));
+        float fy = fc.y + uTime * spd * uCell.y + floor(hash(vec2(blk, 7.7)) * nl) * uCell.y;
+        float line = mod(floor(fy / uCell.y), nl) + 1.0;
+        vec2 lc = vec2(fract(fc.x / uCell.x), fract(fy / uCell.y));
+        vec2 ch = codeAt(mod(cx, 96.0) - 2.0, line);
+        vec2 vq = (fc / uRes - 0.5) * vec2(1.0, 1.25);
+        float fade = 1.0 - uVig * smoothstep(0.22, 0.78, length(vq));
+        return outc + codeInk(ch.y) * codeGlyph(ch.x, lc) * 0.34 * fade;
+    }
+    if (fc.x < uCodeRect.x || fc.x >= uCodeRect.z || fc.y < uCodeRect.y || fc.y >= uCodeRect.w) return outc;
+    vec2 rc = floor((fc - uCodeRect.xy) / uCell);
+    vec2 lc = fract((fc - uCodeRect.xy) / uCell);
+    float cols = floor((uCodeRect.z - uCodeRect.x) / uCell.x + 0.5);
+    float rows = floor((uCodeRect.w - uCodeRect.y) / uCell.y + 0.5);
+    vec3 frame = cSclera * 0.6;
+    if (uMono > 0.5) frame = vec3(dot(frame, vec3(0.299, 0.587, 0.114)));
+    vec3 ink = frame;
+    float code = 32.0;
+    bool ex = rc.x == 0.0 || rc.x == cols - 1.0;
+    bool ey = rc.y == 0.0 || rc.y == 2.0 || rc.y == rows - 1.0;
+    if (ex && ey) code = 43.0;                  // +
+    else if (ey) code = 45.0;                   // -
+    else if (ex) code = 124.0;                  // |
+    else if (rc.y == 1.0) {                     // title bar: [ name ]       o o o
+        code = codeAt(rc.x - 3.0, 0.0).x;
+        if (rc.x == 1.0) code = 91.0;
+        if (rc.x == 17.0) code = 93.0;
+        if (rc.x > 17.0) code = 32.0;
+        float d = rc.x - (cols - 9.0);
+        if (d >= 0.0 && d <= 6.0 && mod(d, 3.0) == 0.0) code = 111.0;
+        ink = cHi * 0.9;
+    } else {                                    // scrolling source, with line numbers
+        float fy = fc.y - (uCodeRect.y + 3.0 * uCell.y) + uTime * uCodeSpeed * uCell.y;
+        float line = mod(floor(fy / uCell.y), nl) + 1.0;
+        lc.y = fract(fy / uCell.y);
+        if (rc.x <= 5.0) {
+            float k = 5.0 - rc.x;               // digit position from the right
+            float p10 = pow(10.0, k);
+            if (rc.x >= 1.0 && (line >= p10 || k == 0.0))
+                code = 48.0 + mod(floor(line / p10 + 0.0001), 10.0);
+            ink = frame * 0.55;
+        } else {
+            vec2 ch = codeAt(rc.x - 7.0, line);
+            code = ch.x;
+            ink = codeInk(ch.y);
+        }
+        // fade the lines in and out at the top and bottom of the window
+        float yy = (rc.y - 3.0) / max(1.0, rows - 4.0);
+        ink *= smoothstep(0.0, 0.06, yy) * smoothstep(1.0, 0.94, yy);
+    }
+    return cBg * 0.4 + ink * codeGlyph(code, lc);
+}
+
 void main() {
     vec2 fc = vec2(gl_FragCoord.x, uRes.y - gl_FragCoord.y);
     vec2 cell = floor(fc / uCell);
@@ -1982,6 +2115,7 @@ void main() {
     float m = texture2D(uAtlas, vec2((gi + local.x) / uGlyphs, local.y)).r;
     vec3 ink = col / max(lum, 0.001) * clamp(0.22 + lum * 1.5, 0.0, 1.25);
     vec3 outc = cBg * (1.0 - uVig * 0.5) + ink * m;
+    if (uCodeMode > 0.5) outc = codeWindow(fc, outc, gi > 0.0 ? lum : 0.0);
     if (uPlus.z > 0.0) {                         // the + settings button, top left
         vec2 q = fc - uPlus.xy;
         float r = uPlus.z, L = length(q);
@@ -2326,6 +2460,26 @@ class GLRenderer:
                               GL_LUMINANCE, GL_UNSIGNED_BYTE, atlas.ctypes.data)
         self.glUniform1i(self.u("uAtlas"), 0)
         self.glUniform1f(self.u("uGlyphs"), float(len(GPU_RAMP)))
+        # the code window: a full ASCII font, and the source text to scroll
+        full = np.concatenate(list(masks), axis=1)                       # (ch, 96*cw)
+        full = np.ascontiguousarray(np.clip(full * 255 + 0.5, 0, 255).astype(np.uint8))
+        code = code_texture()
+        self.code_lines = code.shape[0]
+        active = self.fn("glActiveTexture", None, wt.UINT)
+        for unit, (fmt, img, name) in enumerate(((GL_LUMINANCE, full, "uAscii"),
+                                                  (0x190A, code, "uCode")), 1):   # LUMINANCE_ALPHA
+            active(0x84C0 + unit)                                         # GL_TEXTURE0 + unit
+            t = wt.UINT()
+            opengl32.glGenTextures(1, ctypes.byref(t))
+            opengl32.glBindTexture(GL_TEXTURE_2D, t.value)
+            opengl32.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST)
+            opengl32.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST)
+            opengl32.glTexImage2D(GL_TEXTURE_2D, 0, fmt, img.shape[1], img.shape[0], 0,
+                                  fmt, GL_UNSIGNED_BYTE, img.ctypes.data)
+            self.glUniform1i(self.u(name), unit)
+        active(0x84C0)
+        self.glUniform2f(self.u("uCodeSize"), float(CODE_TEX_W), float(self.code_lines))
+        self.code_mode = 0
 
     def set_theme(self, name, st=None):
         t = effective_theme(name, st)
@@ -2336,8 +2490,27 @@ class GLRenderer:
         self.glUniform1f(self.u("uPrism"), float(t["prism"]))
         self.glUniform1f(self.u("uMono"), float(t.get("mono", 0)))
         if st:
+            self.set_code(st)
             self.glUniform1f(self.u("uVig"), float(st.get("vignette", VIGNETTE)))
             self.glUniform1f(self.u("uHunter"), 1.0 if st.get("hunter", HUNTER_EYES) else 0.0)
+
+    def set_code(self, st):
+        """Place the scrolling code window (in whole character cells)."""
+        name = str(st.get("code_window", "Off")).title()
+        mode = CODE_POSITIONS.index(name) if name in CODE_POSITIONS else 0
+        cols, rows = self.w // self.cw, self.h // self.ch
+        pw = min(cols - 6, max(60, round(cols * 0.30)))
+        x0 = {1: 3, 2: cols - pw - 3, 3: (cols - pw) // 2}.get(mode, 0)
+        y0, y1 = round(rows * 0.09), rows - round(rows * 0.09)
+        if mode == 4:
+            x0, pw, y0, y1 = 0, cols, 0, rows
+        self.glUniform4f(self.u("uCodeRect"), x0 * self.cw, y0 * self.ch, (x0 + pw) * self.cw, y1 * self.ch)
+        self.glUniform1f(self.u("uCodeMode"), float(mode))
+        try:
+            speed = max(0.5, min(80.0, float(st.get("code_speed", 8.0))))
+        except (TypeError, ValueError):
+            speed = 8.0
+        self.glUniform1f(self.u("uCodeSpeed"), speed)
 
     def draw(self, g, scale, swap=True):
         U1, U2 = self.glUniform1f, self.glUniform2f
@@ -2995,6 +3168,23 @@ def run_settings():
                       from_val=lambda v: float(v or 0)),
     }
 
+    # --- code window ------------------------------------------------------------
+    heading("Code window")
+    code_var = tk.StringVar(value=str(st.get("code_window", "Off")).title())
+    code_box = ttk.Combobox(body, textvariable=code_var, values=CODE_POSITIONS, state="readonly", width=14)
+    labelled("Position", code_box)
+    row[0] += 1
+
+    def code_changed(_=None):
+        st["code_window"] = code_var.get()
+        save(True)
+    code_box.bind("<<ComboboxSelected>>", code_changed)
+    sliders["code_speed"] = slider("Scroll speed", "code_speed", 1, 40, lambda v: f"{v:.0f} lines/s",
+                                   to_val=lambda v: round(v))
+    ttk.Label(body, text="Scrolls this program's own source code. Everywhere puts it behind the eye.",
+              style="Dim.TLabel").grid(row=row[0], column=0, columnspan=4, sticky="w")
+    row[0] += 1
+
     # --- eye shape / app ------------------------------------------------------
     heading("Eye shape")
     ttk.Label(body, text="Drag a lid or a corner of the eye on your desktop to reshape it.\n"
@@ -3037,6 +3227,7 @@ def run_settings():
         mono_var.set(bool(GPU_THEMES[GPU_THEME_ORDER[0]].get("mono", 0)))
         hunter_var.set(bool(st["hunter"]))
         plus_var.set(True)
+        code_var.set("Off")
         for key, var in sliders.items():
             var.set(float(st[key] or 0))
         refresh_swatches()
