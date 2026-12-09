@@ -8,7 +8,9 @@ canthal tilt under a low, heavy brow, in black and white with a dark vignette,
 running at the monitor's refresh rate. It follows the cursor and blinks. Grab
 either lid anywhere along it, or a corner, and drag to reshape the eye (narrower hunter
 eyes, rounder doe eyes, more or less tilt); the shape is saved and kept across
-restarts. Right-click the desktop to reset it. Without a usable GPU it falls back to a numpy/GDI renderer.
+restarts. Right-click the desktop to reset it. The + button in the top-left
+corner (or running the exe again) opens a settings window: theme, colours,
+pupil, black and white, eye size, vignette, follow speed, frame rate. Without a usable GPU it falls back to a numpy/GDI renderer.
 
 Themes (Ctrl + Alt + Shift + T cycles; the choice is remembered)
     noir      black and white (default)
@@ -20,6 +22,7 @@ Usage
     pythonw ascii_eyes.py                  run as wallpaper (no console window)
     pythonw ascii_eyes.py --theme carmine  start with a given theme
     python  ascii_eyes.py --preview        run in a normal window for testing
+    python  ascii_eyes.py --settings       open the settings window
     python  ascii_eyes.py --stop           stop the running wallpaper
     python  ascii_eyes.py --install-startup / --remove-startup
 
@@ -1599,10 +1602,68 @@ GPU_THEME_ORDER = list(GPU_THEMES)
 TO_GPU_THEME = {"carmine": "crimson"}           # old CPU theme names -> GPU ones
 TO_CPU_THEME = {"amethyst": "azure", "noir": "azure"}
 
+# --- user settings (edited from the + button's settings window) -------------
+COLOR_KEYS = [("bg", "Background"), ("skin", "Skin and brow"), ("sclera", "Eye white"),
+              ("vein", "Veins"), ("iris", "Iris"), ("deep", "Iris shadow"),
+              ("hi", "Highlights"), ("glint", "Glint")]
+PUPILS = ["Theme default", "Round", "Star", "Slit"]
+
+
+def default_settings():
+    return {"colors": {}, "mono": None, "pupil": None, "vignette": VIGNETTE, "eye_scale": 1.0,
+            "gaze_speed": GAZE_SPEED, "fps": GPU_FPS, "hunter": HUNTER_EYES, "show_plus": True,
+            "shape_reset": 0}
+
+
+def settings_file():
+    return os.path.join(SETTINGS_DIR, "settings.json")
+
+
+def load_settings():
+    st = default_settings()
+    try:
+        with open(settings_file(), encoding="utf-8") as f:
+            saved = json.load(f)
+        if isinstance(saved, dict):
+            for k in st:
+                if k in saved:
+                    st[k] = saved[k]
+    except (OSError, ValueError):
+        pass
+    if not isinstance(st["colors"], dict):
+        st["colors"] = {}
+    return st
+
+
+def save_settings(st):
+    try:
+        os.makedirs(SETTINGS_DIR, exist_ok=True)
+        tmp = settings_file() + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(st, f, indent=1)
+        os.replace(tmp, settings_file())
+    except OSError:
+        pass
+
+
+def effective_theme(name, st=None):
+    """A GPU theme with the user's colour / pupil / black-and-white overrides."""
+    t = dict(GPU_THEMES.get(name, GPU_THEMES[GPU_THEME_ORDER[0]]))
+    if st:
+        for k, v in st.get("colors", {}).items():
+            if k in t and isinstance(v, str) and len(v.lstrip("#")) == 6:
+                t[k] = v
+        if st.get("mono") is not None:
+            t["mono"] = int(bool(st["mono"]))
+        if st.get("pupil") is not None:
+            t["pupil"] = int(st["pupil"])
+    return t
+
 FRAG_SHADER = r"""
 #version 120
 uniform vec2 uRes, uCell, uGaze, uLight, uCornerI, uCornerO;
 uniform vec4 uLid;   // upper height, lower height, upper peak, lower peak
+uniform vec4 uPlus;  // settings button: centre x, y (pixels), radius, hover
 uniform float uScale, uTime, uOpen, uPupil, uGlitch, uGlyphs, uPupilShape, uPrism, uLit, uTilt, uMono, uVig, uHunter;
 uniform sampler2D uAtlas;
 uniform vec3 cBg, cSkin, cSclera, cVein, cDeep, cIris, cHi, cGlint;
@@ -1920,7 +1981,20 @@ void main() {
     if (lum < 0.035) gi = 0.0;
     float m = texture2D(uAtlas, vec2((gi + local.x) / uGlyphs, local.y)).r;
     vec3 ink = col / max(lum, 0.001) * clamp(0.22 + lum * 1.5, 0.0, 1.25);
-    gl_FragColor = vec4(cBg * (1.0 - uVig * 0.5) + ink * m, 1.0);
+    vec3 outc = cBg * (1.0 - uVig * 0.5) + ink * m;
+    if (uPlus.z > 0.0) {                         // the + settings button, top left
+        vec2 q = fc - uPlus.xy;
+        float r = uPlus.z, L = length(q);
+        float ring = 1.0 - smoothstep(0.5, 1.5, abs(L - r));
+        float arm = r * 0.5;
+        float bar = max((1.0 - smoothstep(0.6, 1.6, abs(q.y))) * (1.0 - smoothstep(arm - 0.5, arm + 0.5, abs(q.x))),
+                        (1.0 - smoothstep(0.6, 1.6, abs(q.x))) * (1.0 - smoothstep(arm - 0.5, arm + 0.5, abs(q.y))));
+        float disc = 1.0 - smoothstep(r - 1.0, r, L);
+        vec3 btn = mix(vec3(0.82), cHi, 0.35);
+        outc = mix(outc, outc * 0.4 + btn * 0.10 * uPlus.w, disc);
+        outc = max(outc, btn * max(ring * 0.75, bar) * mix(0.42, 1.0, uPlus.w));
+    }
+    gl_FragColor = vec4(outc, 1.0);
 }
 """
 
@@ -2041,7 +2115,8 @@ class GpuEye:
         my, mp = (0.60, 0.24) if HUNTER_EYES else (0.72, 0.36)
         ty = max(-my, min(my, e.gx / (e.ew * 0.5) * my))
         tp = max(-mp, min(mp, e.gy / (e.eh * 0.55) * mp))
-        k, d = 420.0, 36.0                      # quick, slightly springy saccade
+        sp = max(0.1, GAZE_SPEED / 40.0)         # "follow speed" setting
+        k, d = 420.0 * sp, 36.0 * math.sqrt(sp)  # quick, slightly springy saccade
         self.vyaw += ((ty - self.yaw) * k - self.vyaw * d) * dt
         self.vpitch += ((tp - self.pitch) * k - self.vpitch * d) * dt
         self.yaw += self.vyaw * dt
@@ -2252,14 +2327,17 @@ class GLRenderer:
         self.glUniform1i(self.u("uAtlas"), 0)
         self.glUniform1f(self.u("uGlyphs"), float(len(GPU_RAMP)))
 
-    def set_theme(self, name):
-        t = GPU_THEMES[name]
+    def set_theme(self, name, st=None):
+        t = effective_theme(name, st)
         for key, uname in (("bg", "cBg"), ("skin", "cSkin"), ("sclera", "cSclera"), ("vein", "cVein"),
                            ("deep", "cDeep"), ("iris", "cIris"), ("hi", "cHi"), ("glint", "cGlint")):
             self.glUniform3f(self.u(uname), *_rgb(t[key]))
         self.glUniform1f(self.u("uPupilShape"), float(t["pupil"]))
         self.glUniform1f(self.u("uPrism"), float(t["prism"]))
         self.glUniform1f(self.u("uMono"), float(t.get("mono", 0)))
+        if st:
+            self.glUniform1f(self.u("uVig"), float(st.get("vignette", VIGNETTE)))
+            self.glUniform1f(self.u("uHunter"), 1.0 if st.get("hunter", HUNTER_EYES) else 0.0)
 
     def draw(self, g, scale, swap=True):
         U1, U2 = self.glUniform1f, self.glUniform2f
@@ -2273,6 +2351,7 @@ class GLRenderer:
         U2(self.u("uCornerI"), *sh["inner"])
         U2(self.u("uCornerO"), *sh["outer"])
         self.glUniform4f(self.u("uLid"), sh["upper"], sh["lower"], sh["upper_peak"], sh["lower_peak"])
+        self.glUniform4f(self.u("uPlus"), *g.get("plus", (0.0, 0.0, 0.0, 0.0)))
         U1(self.u("uOpen"), g["open"])
         U1(self.u("uPupil"), g["pupil"])
         U1(self.u("uGlitch"), g["glitch"])
@@ -2359,9 +2438,11 @@ class App:
             if theme not in GPU_THEMES:
                 theme = GPU_THEME_ORDER[0]
             self.theme_name = theme
-            self.gl.set_theme(theme)
             self.renderer = self.eye = GpuEye(mw, mh)
-            self.fps = GPU_FPS or refresh_rate()
+            self.eye.S0 = self.eye.S
+            self.settings_seen = self.settings_stamp()
+            self.settings = load_settings()
+            self.apply_settings()
             self.setup_common(mx, my, mw, mh, preview)
             return
         self.theme_order = THEME_ORDER
@@ -2393,6 +2474,9 @@ class App:
         else:
             self.mode = "preview window"
         self.last = time.perf_counter()
+        self.plus_hover = 0.0
+        if not hasattr(self, "settings"):
+            self.settings = default_settings()
         self.running = True
         self.exit_requested = False
         self.frames = 0
@@ -2472,11 +2556,71 @@ class App:
         self.frame.px[:] = bg.astype(np.uint8)
         self.prev_layer = np.full((self.rows, self.cols), 255, np.uint8)  # force a full redraw
 
+    # --- settings (+ button) ------------------------------------------------------
+    def apply_settings(self):
+        global GAZE_SPEED
+        st = self.settings
+        self.gl.set_theme(self.theme_name, st)
+        try:
+            scale = max(0.3, min(2.5, float(st.get("eye_scale", 1.0))))
+            GAZE_SPEED = max(2.0, min(200.0, float(st.get("gaze_speed", 40.0))))
+            fps = int(st.get("fps") or 0)
+        except (TypeError, ValueError):
+            scale, fps = 1.0, 0
+        self.eye.S = self.eye.S0 * scale
+        self.fps = max(20, min(360, fps)) if fps else (GPU_FPS or refresh_rate())
+        reset = st.get("shape_reset", 0)
+        if getattr(self, "shape_reset_seen", None) not in (None, reset):
+            self.eye.target = default_shape()      # "Reset eye shape" pressed in settings
+            forget_shape()
+        self.shape_reset_seen = reset
+
+    def settings_stamp(self):
+        stamp = []
+        for path in (settings_file(), THEME_FILE):
+            try:
+                stamp.append(os.path.getmtime(path))
+            except OSError:
+                stamp.append(0)
+        return tuple(stamp)
+
+    def check_settings(self, now):
+        """Pick up changes written by the settings window (live)."""
+        if now - getattr(self, "last_settings_check", 0) < 0.25:
+            return
+        self.last_settings_check = now
+        stamp = self.settings_stamp()
+        if stamp == self.settings_seen:
+            return
+        self.settings_seen = stamp
+        self.settings = load_settings()
+        name = load_theme()
+        name = TO_GPU_THEME.get(name, name)
+        if name in GPU_THEMES:
+            self.theme_name = name
+        self.apply_settings()
+
+    def plus_geometry(self):
+        """Centre (local pixels, y down) and radius of the + button."""
+        r = max(9, round(13 * self.mh / 1080))
+        return r + max(10, round(16 * self.mh / 1080)), r + max(10, round(16 * self.mh / 1080)), r
+
+    def open_settings(self):
+        try:
+            if FROZEN:
+                cmd = [sys.executable, "--settings"]
+            else:
+                pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+                cmd = [pyw if os.path.exists(pyw) else sys.executable, os.path.abspath(__file__), "--settings"]
+            subprocess.Popen(cmd, creationflags=0x08000000)
+        except OSError as exc:
+            print("could not open settings:", exc)
+
     def set_theme(self, name):
         """Switch theme in place and remember the choice."""
         self.theme_name = name
         if self.gl:
-            self.gl.set_theme(name)
+            self.gl.set_theme(name, self.settings)
             save_theme(name)
             return
         self.renderer = self.make_renderer(name)
@@ -2529,6 +2673,18 @@ class App:
         elif not getattr(self, "drag_was_down", False):
             # decide once, at the press: was it on the desktop (or our preview)?
             self.drag_ok = self.on_desktop()
+            if self.drag_ok and self.gl and self.settings.get("show_plus", True):
+                px, py, pr = self.plus_geometry()
+                cx, cy = cursor_pos()
+                if self.preview:
+                    o = wt.POINT(0, 0)
+                    user32.ClientToScreen(self.hwnd, ctypes.byref(o))
+                    ox, oy = o.x, o.y
+                else:
+                    ox, oy = self.mx, self.my
+                if math.hypot(cx - ox - px, cy - oy - py) <= pr + 3:
+                    self.open_settings()           # the + button was clicked
+                    self.drag_ok = False           # ...so it isn't an eye drag
         self.drag_was_down = down
         return self.drag_ok
 
@@ -2586,7 +2742,15 @@ class App:
         state["drag_on"] = self.desktop_drag()
         state["rclick"] = self.desktop_rclick()
         if self.gl:
-            self.gl.draw(self.eye.step(state), self.eye.S)
+            self.check_settings(now)
+            g = self.eye.step(state)
+            if self.settings.get("show_plus", True):
+                px, py, pr = self.plus_geometry()
+                cx, cy = cursor_pos()
+                hot = math.hypot(cx - sx - px, cy - sy - py) <= pr + 3
+                self.plus_hover += ((1.0 if hot else 0.0) - self.plus_hover) * (1 - math.exp(-dt * 14))
+                g["plus"] = (float(px), float(py), float(pr), self.plus_hover)
+            self.gl.draw(g, self.eye.S)
         else:
             self.present(*self.renderer.render(state))
         self.frames += 1
@@ -2607,6 +2771,7 @@ class App:
                 if wait >= 0.4:                      # paused (covered by a window)
                     nxt = now + wait
                 else:                                # fixed schedule: steady frame rate
+                    period = 1.0 / self.fps          # (the frame-rate setting can change live)
                     nxt += period
                     if nxt < now - period:
                         nxt = now
@@ -2636,7 +2801,8 @@ def install_startup():
     ps = (f"$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{lnk}');"
           f"$s.TargetPath='{target}';$s.Arguments='{arguments}';"
           f"$s.WorkingDirectory='{os.path.dirname(target)}';$s.Save()")
-    subprocess.run(["powershell", "-NoProfile", "-Command", ps], check=True)
+    subprocess.run(["powershell", "-NoProfile", "-Command", ps], check=True,
+                   creationflags=0x08000000)       # no console flash
     print("Added to startup:", lnk)
 
 
@@ -2658,6 +2824,262 @@ def signal_stop():
     print("Stop signal sent.")
 
 
+# ------------------------------------------------------------- settings UI --
+SETTINGS_TITLE = "ASCII Eyes settings"
+
+
+def run_settings():
+    """The window the + button opens. Every change is saved at once and the
+    running wallpaper picks it up live."""
+    kernel32.CreateMutexW(None, False, "Local\\AsciiEyesSettings")
+    if ctypes.get_last_error() == 183:              # already open: bring it forward
+        h = user32.FindWindowW(None, SETTINGS_TITLE)
+        if h:
+            user32.ShowWindow(h, 9)                 # SW_RESTORE
+            user32.SetForegroundWindow(h)
+        return
+    import tkinter as tk
+    from tkinter import ttk, colorchooser
+
+    BG, PANEL, FG, DIM, ACC = "#111214", "#1a1b1f", "#e8e8ea", "#8a8c93", "#d8d8dc"
+    st = load_settings()
+    theme_name = TO_GPU_THEME.get(load_theme(), load_theme())
+    if theme_name not in GPU_THEMES:
+        theme_name = GPU_THEME_ORDER[0]
+
+    root = tk.Tk()
+    root.title(SETTINGS_TITLE)
+    root.configure(bg=BG)
+    root.resizable(False, False)
+    try:
+        root.iconbitmap(sys.executable if FROZEN else os.path.join(os.path.dirname(os.path.abspath(__file__)), "eye.ico"))
+    except tk.TclError:
+        pass
+    style = ttk.Style(root)
+    style.theme_use("clam")
+    style.configure(".", background=BG, foreground=FG, fieldbackground=PANEL, bordercolor="#2a2b30",
+                    lightcolor=PANEL, darkcolor=PANEL, troughcolor="#24252a", font=("Segoe UI", 10))
+    style.configure("TLabel", background=BG, foreground=FG)
+    style.configure("Dim.TLabel", foreground=DIM, font=("Segoe UI", 9))
+    style.configure("Head.TLabel", foreground=FG, font=("Segoe UI Semibold", 11))
+    style.configure("Title.TLabel", foreground=FG, font=("Segoe UI Semibold", 16))
+    style.configure("TCheckbutton", background=BG, foreground=FG)
+    style.map("TCheckbutton", background=[("active", BG)], indicatorcolor=[("selected", ACC), ("!selected", PANEL)])
+    style.configure("TButton", background="#24252a", foreground=FG, padding=(10, 5), borderwidth=0)
+    style.map("TButton", background=[("active", "#33343a")])
+    style.configure("TCombobox", arrowcolor=FG, foreground=FG, padding=4)
+    style.map("TCombobox", fieldbackground=[("readonly", PANEL)], foreground=[("readonly", FG)],
+              selectbackground=[("readonly", PANEL)], selectforeground=[("readonly", FG)])
+    root.option_add("*TCombobox*Listbox.background", PANEL)
+    root.option_add("*TCombobox*Listbox.foreground", FG)
+    style.configure("Horizontal.TScale", background=BG, troughcolor="#2a2b30", sliderthickness=14)
+
+    pending = [None]
+
+    def save(now=False):
+        """Write the settings (debounced for sliders)."""
+        if pending[0]:
+            root.after_cancel(pending[0])
+            pending[0] = None
+        if now:
+            save_settings(st)
+        else:
+            pending[0] = root.after(90, lambda: (save_settings(st), pending.__setitem__(0, None)))
+
+    body = tk.Frame(root, bg=BG, padx=22, pady=18)
+    body.pack(fill="both", expand=True)
+    ttk.Label(body, text="ASCII Eyes", style="Title.TLabel").grid(row=0, column=0, columnspan=4, sticky="w")
+    ttk.Label(body, text="Changes apply to the wallpaper straight away.", style="Dim.TLabel") \
+        .grid(row=1, column=0, columnspan=4, sticky="w", pady=(0, 10))
+    row = [2]
+
+    def heading(text):
+        ttk.Label(body, text=text, style="Head.TLabel").grid(row=row[0], column=0, columnspan=4, sticky="w", pady=(12, 4))
+        row[0] += 1
+
+    def labelled(text, widget, col=0):
+        ttk.Label(body, text=text).grid(row=row[0], column=col, sticky="w", pady=3, padx=(0, 10))
+        widget.grid(row=row[0], column=col + 1, sticky="we", pady=3, padx=(0, 16))
+
+    # --- look ---------------------------------------------------------------
+    heading("Look")
+    theme_var = tk.StringVar(value=theme_name)
+    theme_box = ttk.Combobox(body, textvariable=theme_var, values=GPU_THEME_ORDER, state="readonly", width=14)
+    labelled("Theme", theme_box)
+    pupil_var = tk.StringVar(value=PUPILS[0] if st["pupil"] is None else PUPILS[int(st["pupil"]) + 1])
+    pupil_box = ttk.Combobox(body, textvariable=pupil_var, values=PUPILS, state="readonly", width=14)
+    labelled("Pupil", pupil_box, 2)
+    row[0] += 1
+    mono_var = tk.BooleanVar(value=bool(effective_theme(theme_name, st).get("mono", 0)))
+    hunter_var = tk.BooleanVar(value=bool(st["hunter"]))
+    plus_var = tk.BooleanVar(value=bool(st["show_plus"]))
+    ttk.Checkbutton(body, text="Black and white", variable=mono_var,
+                    command=lambda: (st.__setitem__("mono", mono_var.get()), save(True))) \
+        .grid(row=row[0], column=0, columnspan=2, sticky="w", pady=3)
+    ttk.Checkbutton(body, text="Hunter eyes (off = classic wide eye)", variable=hunter_var,
+                    command=lambda: (st.__setitem__("hunter", hunter_var.get()), save(True))) \
+        .grid(row=row[0], column=2, columnspan=2, sticky="w", pady=3)
+    row[0] += 1
+
+    # --- colours ------------------------------------------------------------
+    heading("Colours")
+    swatches = {}
+
+    def refresh_swatches():
+        t = effective_theme(theme_var.get(), st)
+        for key, sw in swatches.items():
+            sw.configure(bg=t[key])
+
+    def pick(key, label):
+        t = effective_theme(theme_var.get(), st)
+        _, hexv = colorchooser.askcolor(color=t[key], title=label, parent=root)
+        if hexv:
+            st["colors"][key] = hexv
+            refresh_swatches()
+            save(True)
+
+    for i, (key, label) in enumerate(COLOR_KEYS):
+        r, c = row[0] + i // 2, (i % 2) * 2
+        sw = tk.Label(body, width=4, relief="flat", bd=0, cursor="hand2", highlightthickness=1,
+                      highlightbackground="#3a3b40")
+        sw.grid(row=r, column=c, sticky="w", pady=3)
+        sw.bind("<Button-1>", lambda e, k=key, l=label: pick(k, l))
+        lab = ttk.Label(body, text=label, cursor="hand2")
+        lab.grid(row=r, column=c + 1, sticky="w", pady=3)
+        lab.bind("<Button-1>", lambda e, k=key, l=label: pick(k, l))
+        swatches[key] = sw
+    row[0] += (len(COLOR_KEYS) + 1) // 2
+    ttk.Label(body, text="Click a swatch to change it. In black and white the colours show as greys.",
+              style="Dim.TLabel").grid(row=row[0], column=0, columnspan=4, sticky="w")
+    row[0] += 1
+
+    def reset_colours():
+        st["colors"] = {}
+        refresh_swatches()
+        save(True)
+    ttk.Button(body, text="Reset colours to theme", command=reset_colours) \
+        .grid(row=row[0], column=0, columnspan=2, sticky="w", pady=(6, 0))
+    row[0] += 1
+
+    # --- motion ---------------------------------------------------------------
+    heading("Size and motion")
+    refresh_hz = refresh_rate()
+
+    def slider(label, key, lo, hi, fmt, col=0, to_val=float, from_val=float):
+        var = tk.DoubleVar(value=from_val(st[key]))
+        val = ttk.Label(body, style="Dim.TLabel", width=15)
+
+        def changed(_=None):
+            v = to_val(var.get())
+            st[key] = v
+            val.configure(text=fmt(v))
+            save()
+        sc = ttk.Scale(body, from_=lo, to=hi, variable=var, command=changed, length=170)
+        ttk.Label(body, text=label).grid(row=row[0], column=0, sticky="w", pady=4)
+        sc.grid(row=row[0], column=1, columnspan=2, sticky="we", pady=4)
+        val.grid(row=row[0], column=3, sticky="w", padx=(8, 0))
+        val.configure(text=fmt(to_val(var.get())))
+        row[0] += 1
+        return var
+
+    sliders = {
+        "eye_scale": slider("Eye size", "eye_scale", 0.5, 1.8, lambda v: f"{v * 100:.0f}%",
+                            to_val=lambda v: round(v, 2)),
+        "vignette": slider("Vignette", "vignette", 0.0, 1.0, lambda v: f"{v * 100:.0f}%",
+                           to_val=lambda v: round(v, 2)),
+        "gaze_speed": slider("Follow speed", "gaze_speed", 5, 120, lambda v: f"{v:.0f}",
+                             to_val=lambda v: round(v)),
+        "fps": slider("Frame rate", "fps", 0, 240,
+                      lambda v: f"{refresh_hz} (monitor)" if v < 20 else f"{v:.0f} fps",
+                      to_val=lambda v: 0 if v < 20 else int(round(v / 5) * 5),
+                      from_val=lambda v: float(v or 0)),
+    }
+
+    # --- eye shape / app ------------------------------------------------------
+    heading("Eye shape")
+    ttk.Label(body, text="Drag a lid or a corner of the eye on your desktop to reshape it.\n"
+                         "Right-click the desktop to put it back.", style="Dim.TLabel") \
+        .grid(row=row[0], column=0, columnspan=4, sticky="w")
+    row[0] += 1
+
+    def reset_shape():
+        st["shape_reset"] = int(st.get("shape_reset", 0)) + 1
+        forget_shape()
+        save(True)
+    ttk.Button(body, text="Reset eye shape", command=reset_shape) \
+        .grid(row=row[0], column=0, columnspan=2, sticky="w", pady=(6, 0))
+    row[0] += 1
+
+    heading("App")
+    startup_var = tk.BooleanVar(value=os.path.exists(startup_shortcut_path()))
+
+    def toggle_startup():
+        try:
+            install_startup() if startup_var.get() else remove_startup()
+        except Exception:
+            startup_var.set(os.path.exists(startup_shortcut_path()))
+    ttk.Checkbutton(body, text="Start with Windows", variable=startup_var, command=toggle_startup) \
+        .grid(row=row[0], column=0, columnspan=2, sticky="w", pady=3)
+    ttk.Checkbutton(body, text="Show the + button", variable=plus_var,
+                    command=lambda: (st.__setitem__("show_plus", plus_var.get()), save(True))) \
+        .grid(row=row[0], column=2, columnspan=2, sticky="w", pady=3)
+    row[0] += 1
+
+    def reset_all():
+        keep = int(st.get("shape_reset", 0)) + 1
+        st.clear()
+        st.update(default_settings())
+        st["shape_reset"] = keep
+        forget_shape()
+        theme_var.set(GPU_THEME_ORDER[0])
+        save_theme(GPU_THEME_ORDER[0])
+        pupil_var.set(PUPILS[0])
+        mono_var.set(bool(GPU_THEMES[GPU_THEME_ORDER[0]].get("mono", 0)))
+        hunter_var.set(bool(st["hunter"]))
+        plus_var.set(True)
+        for key, var in sliders.items():
+            var.set(float(st[key] or 0))
+        refresh_swatches()
+        save(True)
+
+    btns = tk.Frame(body, bg=BG)
+    btns.grid(row=row[0], column=0, columnspan=4, sticky="we", pady=(16, 0))
+    ttk.Button(btns, text="Reset everything", command=reset_all).pack(side="left")
+    ttk.Button(btns, text="Turn wallpaper off", command=signal_stop).pack(side="left", padx=8)
+    ttk.Button(btns, text="Close", command=root.destroy).pack(side="right")
+
+    def theme_changed(_=None):
+        save_theme(theme_var.get())
+        mono_var.set(bool(effective_theme(theme_var.get(), st).get("mono", 0)))
+        refresh_swatches()
+
+    def pupil_changed(_=None):
+        i = PUPILS.index(pupil_var.get())
+        st["pupil"] = None if i == 0 else i - 1
+        save(True)
+    theme_box.bind("<<ComboboxSelected>>", theme_changed)
+    pupil_box.bind("<<ComboboxSelected>>", pupil_changed)
+    refresh_swatches()
+
+    root.update_idletasks()
+    try:                                            # dark title bar to match
+        hwnd = user32.GetParent(root.winfo_id()) or root.winfo_id()
+        val = ctypes.c_int(1)
+        ctypes.WinDLL("dwmapi").DwmSetWindowAttribute(wt.HWND(hwnd), 20, ctypes.byref(val), 4)
+        root.withdraw(); root.deiconify()           # repaint the frame
+    except Exception:
+        pass
+    # open near the top-left, by the + button
+    root.geometry(f"+{40}+{40}")
+    root.lift()
+    root.attributes("-topmost", True)
+    root.after(300, lambda: root.attributes("-topmost", False))
+    root.focus_force()
+    root.mainloop()
+    if pending[0]:
+        save_settings(st)
+
+
 def main():
     if sys.stdout is None:              # windowed .exe: give print() somewhere to go
         sys.stdout = sys.stderr = open(os.devnull, "w")
@@ -2665,12 +3087,16 @@ def main():
     ap.add_argument("--preview", action="store_true", help="run in a normal window")
     ap.add_argument("--stop", action="store_true", help="stop the running wallpaper")
     ap.add_argument("--theme", choices=sorted(set(THEME_ORDER) | set(GPU_THEMES)), help="eye theme (remembered for next time)")
+    ap.add_argument("--settings", action="store_true", help="open the settings window")
     ap.add_argument("--install-startup", action="store_true")
     ap.add_argument("--remove-startup", action="store_true")
     args = ap.parse_args()
 
     if args.stop:
         return signal_stop()
+    if args.settings:
+        enable_dpi_awareness()
+        return run_settings()
     if args.install_startup:
         return install_startup()
     if args.remove_startup:
@@ -2682,11 +3108,8 @@ def main():
         if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
             print("ASCII Eyes is already running.")
             if FROZEN or sys.stdout.name == os.devnull:
-                # double-clicked again: offer to turn it off (MB_YESNO | MB_ICONQUESTION)
-                if message_box("ASCII Eyes is already running on your desktop.\n\n"
-                               "Turn it off?\n\n(Ctrl+Alt+Shift+T switches theme)",
-                               0x4 | 0x20) == 6:
-                    signal_stop()
+                # double-clicked again: open the settings (it has "Turn wallpaper off")
+                run_settings()
             return
     try:
         while True:

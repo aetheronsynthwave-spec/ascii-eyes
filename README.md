@@ -14,8 +14,15 @@ cursor, blinks, and can be grabbed and pulled around.
   wider, or more or less tilted. The shape
   sticks and is saved to `%APPDATA%\AsciiEyes\shape.json`. **Right-click** the
   desktop to reset it to the original.
-- **Black and white** (`noir` theme) with a dark vignette; other colour themes
-  are included.
+- **Settings (+ button)**: click the **+** in the top-left corner of the desktop
+  (or run the exe again while it's running) to open the settings window. It has:
+  - theme, pupil shape, black and white, hunter or classic eye
+  - every colour (background, skin, eye white, veins, iris, highlights...)
+  - eye size, vignette, follow speed, frame rate
+  - reset eye shape, start with Windows, show or hide the +, turn it off
+
+  Changes apply live and are saved in `%APPDATA%\AsciiEyes\settings.json`.
+- **Black and white** (`noir` theme) with a dark vignette by default.
 - Pauses while a maximised window covers the desktop.
 
 ## Run
@@ -26,6 +33,7 @@ Needs Windows 10/11, Python 3.8+ and numpy.
 pip install numpy
 pythonw ascii_eyes.py              # run as the wallpaper
 python ascii_eyes.py --preview     # run in a normal window for testing
+python ascii_eyes.py --settings    # open the settings window
 python ascii_eyes.py --stop        # stop it
 python ascii_eyes.py --install-startup   # start at sign-in
 ```
