@@ -9,8 +9,11 @@ cursor, blinks, and can be grabbed and pulled around.
   (about 1 ms a frame on a laptop RTX 4050). There's a numpy/GDI CPU fallback.
 - **Hunter eyes**: a narrow almond opening with sharp corners and positive
   canthal tilt, a hooded lid, and a low, heavy brow.
-- **Drag to morph**: click and drag on an empty part of the desktop to pull the
-  eye around; let go and it wobbles back like jelly.
+- **Reshape it yourself**: move the cursor near the eye and small rings appear
+  on the two corners and on the top and bottom lids. Drag them to make the eye
+  narrower (hunter), rounder (doe), wider, or more or less tilted. The shape
+  sticks and is saved to `%APPDATA%\AsciiEyes\shape.json`. **Right-click** the
+  desktop to reset it to the original.
 - **Black and white** (`noir` theme) with a dark vignette; other colour themes
   are included.
 - Pauses while a maximised window covers the desktop.
@@ -29,8 +32,7 @@ python ascii_eyes.py --install-startup   # start at sign-in
 
 Hotkeys while running: **Ctrl+Alt+Shift+T** cycles themes, **Ctrl+Alt+Shift+Q** quits.
 
-Settings (eye size, FPS, canthal tilt, vignette, `HUNTER_EYES`, `DRAG_TO_MORPH`,
-`DRAG_RADIUS`, ...) are constants near the top of `ascii_eyes.py`.
+Settings (eye size, FPS, canthal tilt, vignette, `HUNTER_EYES`, `EDIT_SHAPE`, ...) are constants near the top of `ascii_eyes.py`.
 
 ## Build the .exe
 

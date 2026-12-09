@@ -5,9 +5,10 @@ A full-screen close-up of an eye drawn entirely in ASCII characters, rendered
 *behind your desktop icons* like Lively Wallpaper. By default it is a GPU
 (OpenGL shader) "hunter eye": a narrow almond with sharp corners and a positive
 canthal tilt under a low, heavy brow, in black and white with a dark vignette,
-running at the monitor's refresh rate. It follows the cursor and blinks; click
-and drag on an empty part of the desktop to pull it around, and it wobbles back
-when you let go. Without a usable GPU it falls back to a numpy/GDI renderer.
+running at the monitor's refresh rate. It follows the cursor and blinks. Drag
+the handles at the eye's corners and on each lid to reshape it (narrower hunter
+eyes, rounder doe eyes, more or less tilt); the shape is saved and kept across
+restarts. Right-click the desktop to reset it. Without a usable GPU it falls back to a numpy/GDI renderer.
 
 Themes (Ctrl + Alt + Shift + T cycles; the choice is remembered)
     noir      black and white (default)
@@ -28,6 +29,7 @@ Needs: Python 3.8+, numpy  (pip install numpy)
 """
 
 import argparse
+import json
 import ctypes
 import ctypes.wintypes as wt
 import math
@@ -1568,8 +1570,7 @@ def make_glyphs():
 GPU_FPS = 0                  # 0 = match the monitor's refresh rate (e.g. 144)
 CANTHAL_TILT = 0.14          # how much higher the outer corner sits (0 = level)
 GAZE_SPEED = 40.0            # how fast the eye snaps to the cursor (higher = faster)
-DRAG_TO_MORPH = True         # click-and-drag on the desktop to pull the eye around
-DRAG_RADIUS = 1.0            # how much of the eye a drag moves (1.0 = about an eye height)
+EDIT_SHAPE = True            # drag the eye's corners and lids to reshape it; right-click resets
 HUNTER_EYES = True           # narrow hooded eye under a low, heavy brow
 VIGNETTE = 0.9               # darkening towards the screen edges (0 = off, 1 = strong)
 GPU_FONT_SIZE = 7            # points; smaller = finer, more photographic
@@ -1600,8 +1601,8 @@ TO_CPU_THEME = {"amethyst": "azure", "noir": "azure"}
 
 FRAG_SHADER = r"""
 #version 120
-uniform vec2 uRes, uCell, uGaze, uLight, uGrab, uDrag;
-#define DRAG_RADIUS @DRAG_RADIUS@
+uniform vec2 uRes, uCell, uGaze, uLight, uCornerI, uCornerO, uEdit;
+uniform vec4 uLid;   // upper height, lower height, upper peak, lower peak
 uniform float uScale, uTime, uOpen, uPupil, uGlitch, uGlyphs, uPupilShape, uPrism, uLit, uTilt, uMono, uVig, uHunter;
 uniform sampler2D uAtlas;
 uniform vec3 cBg, cSkin, cSclera, cVein, cDeep, cIris, cHi, cGlint;
@@ -1706,9 +1707,13 @@ vec3 eyeball(vec2 p, vec2 lp, float up, float lo, float ax, float W, float h) {
 // the eye is lit (a fine pore texture), so the brow, lash line and lashes can
 // be dark hair against it -- the way they read in a photo.
 vec3 shadeHunter(vec2 p0, vec2 cell) {
-    vec2 p = p0 - vec2(0.0, 0.10);                   // eye sits a little low, brow above
-    float W = 1.26;                                  // half-width: about 3.5 : 1 with the height
-    vec2 lp = vec2(p.x, p.y + uTilt * p.x);          // positive canthal tilt
+    vec2 p = p0 - vec2(0.0, 0.10);                   // face frame (brow, skin)
+    // the opening is defined by two draggable corners and two lid handles
+    vec2 cc = 0.5 * (uCornerI + uCornerO);
+    float W = max(0.2, 0.5 * (uCornerO.x - uCornerI.x));
+    float sl = (uCornerO.y - uCornerI.y) / (2.0 * W); // corner slope = canthal tilt
+    vec2 dq = p0 - cc;
+    vec2 lp = vec2(dq.x, dq.y - sl * dq.x);          // lid frame: corners on lp.y = 0
     float t = lp.x / W;                              // -1 inner corner .. +1 outer corner
     float axr = abs(t);
     float ax = min(axr, 1.0);
@@ -1718,12 +1723,15 @@ vec3 shadeHunter(vec2 p0, vec2 cell) {
     // almond opening: the upper lid runs flat, then drops in a long slope to a
     // pointed inner corner; the lower lid is a shallow curve, deepest just
     // inside the centre
-    float fu = (t < 0.0) ? pow(max(0.0, 1.0 - pow(ax, 1.6)), 1.45)
-                         : pow(max(0.0, 1.0 - pow(ax, 2.2)), 1.35);
-    float tl = clamp((t + 0.15) / (t < -0.15 ? 0.85 : 1.15), -1.0, 1.0);
+    // each lid's highest point can slide along the eye (uLid.z / uLid.w)
+    float tu = clamp((t - uLid.z) / (t < uLid.z ? 1.0 + uLid.z : 1.0 - uLid.z), -1.0, 1.0);
+    float au = abs(tu);
+    float fu = (tu < 0.0) ? pow(max(0.0, 1.0 - pow(au, 1.6)), 1.45)
+                          : pow(max(0.0, 1.0 - pow(au, 2.2)), 1.35);
+    float tl = clamp((t - uLid.w) / (t < uLid.w ? 1.0 + uLid.w : 1.0 - uLid.w), -1.0, 1.0);
     float fl = pow(max(0.0, 1.0 - tl * tl), 1.35);
-    float up = 0.02 - o * 0.31 * fu + uGaze.y * 0.08 * o;
-    float lo = 0.02 + o * 0.39 * fl + uGaze.y * 0.06 * o;
+    float up = -o * uLid.x * fu + uGaze.y * 0.08 * o;
+    float lo = o * uLid.y * fl + uGaze.y * 0.06 * o;
     float inside = smoothstep(0.0, 0.012, lp.y - up) * smoothstep(0.0, 0.012, lo - lp.y) * step(axr, 0.999);
 
     // --- lit skin ---------------------------------------------------------------
@@ -1733,7 +1741,9 @@ vec3 shadeHunter(vec2 p0, vec2 cell) {
     vec2 bp = vec2(p.x, p.y + 0.05 * p.x);           // brow follows the tilt only slightly
     float tb = bp.x / W;
     float browY = -0.47 - 0.05 * exp(-sq((tb - 0.45) / 0.5)) + 0.04 * smoothstep(0.85, 1.25, tb)
-                + 0.17 * sq(smoothstep(0.1, -1.1, tb));
+                + 0.17 * sq(smoothstep(0.1, -1.1, tb))
+                // the brow rides up when the lid is opened wider or the eye is moved up
+                + min(0.0, cc.y - 0.12) - 1.05 * max(0.0, uLid.x - 0.31);
     float thick = mix(0.27, 0.10, smoothstep(-0.9, 1.2, tb));
     float light = 1.0;
     // brow bone catches the light; the hood under the brow falls into shadow
@@ -1782,7 +1792,7 @@ vec3 shadeHunter(vec2 p0, vec2 cell) {
 
     vec3 col = cBg + skin;
     if (inside > 0.0)
-        col = mix(col, eyeball(p, lp, up, lo, ax, W, 1.0), inside);
+        col = mix(col, eyeball(dq, lp, up, lo, ax, W, 1.0), inside);
 
     // lash lines: a heavy dark upper rim (thicker toward the outer corner) and a
     // thinner lower one, drawn over both skin and eyeball
@@ -1790,6 +1800,19 @@ vec3 shadeHunter(vec2 p0, vec2 cell) {
     float ul = exp(-sq((lp.y - up + 0.006) / (0.024 + 0.014 * smoothstep(-0.4, 1.0, t)))) * corner;
     float ll = exp(-sq((lp.y - lo - 0.006) / 0.014)) * corner * 0.75;
     col *= 1.0 - 0.95 * clamp(ul + ll, 0.0, 1.0);
+    // edit handles: faint rings at the corners and lid peaks, bright when hovered
+    if (uEdit.x > 0.01) {
+        vec2 hs[4];
+        hs[0] = uCornerI; hs[1] = uCornerO;
+        hs[2] = cc + vec2(uLid.z * W, -uLid.x + sl * uLid.z * W);
+        hs[3] = cc + vec2(uLid.w * W, uLid.y + sl * uLid.w * W);
+        for (int i = 0; i < 4; i++) {
+            float hot = abs(float(i) - uEdit.y) < 0.5 ? 1.0 : 0.0;
+            float r = length(p0 - hs[i]);
+            float ring = exp(-sq((r - 0.075 - 0.03 * hot) / 0.022));
+            col = max(col, vec3(ring * uEdit.x * (0.5 + 0.5 * hot)));
+        }
+    }
     return col;
 }
 
@@ -1899,10 +1922,6 @@ void main() {
             sc.x += floor((hash(vec2(cell.y * 1.7, fr)) - 0.5) * 34.0 * uGlitch);
     }
     vec2 p = ((sc + 0.5) * uCell - 0.5 * uRes) / uScale;
-    // drag-to-morph: the area around the grabbed point is pulled along with the
-    // cursor (a soft gaussian warp), and wobbles back like jelly on release
-    vec2 gq = p - uGrab - uDrag;
-    p -= uDrag * exp(-dot(gq, gq) / (DRAG_RADIUS * DRAG_RADIUS));
     vec3 col = shade(p, sc);
     if (uMono > 0.5) col = vec3(dot(col, vec3(0.299, 0.587, 0.114)) * 1.08);   // black & white
     // dark vignette: fade towards the screen edges and corners
@@ -1966,6 +1985,46 @@ GL_UNPACK_ALIGNMENT, GL_PACK_ALIGNMENT, GL_QUADS = 0x0CF5, 0x0D05, 0x0007
 GL_FRAGMENT_SHADER, GL_VERTEX_SHADER, GL_COMPILE_STATUS, GL_LINK_STATUS = 0x8B30, 0x8B31, 0x8B81, 0x8B82
 
 
+def default_shape():
+    """The hunter-eye opening: corners in eye units (y down), lid heights and peaks."""
+    w, y = 1.26, 0.12
+    return {"inner": [-w, y + CANTHAL_TILT * w], "outer": [w, y - CANTHAL_TILT * w],
+            "upper": 0.31, "lower": 0.39, "upper_peak": 0.0, "lower_peak": -0.15}
+
+
+def shape_file():
+    return os.path.join(SETTINGS_DIR, "shape.json")
+
+
+def load_shape():
+    shape = default_shape()
+    try:
+        with open(shape_file(), encoding="utf-8") as f:
+            saved = json.load(f)
+        for k, v in saved.items():
+            if k in shape and isinstance(v, type(shape[k])):
+                shape[k] = [float(a) for a in v] if isinstance(v, list) else float(v)
+    except (OSError, ValueError, TypeError):
+        pass
+    return shape
+
+
+def save_shape(shape):
+    try:
+        os.makedirs(SETTINGS_DIR, exist_ok=True)
+        with open(shape_file(), "w", encoding="utf-8") as f:
+            json.dump(shape, f, indent=1)
+    except OSError:
+        pass
+
+
+def forget_shape():
+    try:
+        os.remove(shape_file())
+    except OSError:
+        pass
+
+
 class GpuEye:
     """Gaze physics for the shader eye; looks like one eye to the Brain."""
 
@@ -1978,10 +2037,12 @@ class GpuEye:
         self.yaw = self.pitch = self.vyaw = self.vpitch = 0.0
         self.glitch = 0.0
         self.pupil = 0.34
-        self.grab = [0.0, 0.0]                   # grabbed point, in shader units
-        self.drag = [0.0, 0.0]                   # current pull
-        self.dvel = [0.0, 0.0]
-        self.press = None                        # cursor position where the drag began
+        self.target = load_shape()               # the shape being edited / saved
+        self.shape = json.loads(json.dumps(self.target))   # the shape on screen (eases to target)
+        self.active = None                       # handle being dragged: 0 inner 1 outer 2 upper 3 lower
+        self.hover = None
+        self.was_down = False
+        self.edit_vis = 0.0
 
     def step(self, st):
         dt = st["dt"]
@@ -2003,32 +2064,83 @@ class GpuEye:
         prox = max(0.0, 1 - math.hypot(cx - e.cx, cy - e.cy) / (self.S * 1.6))
         want = 0.34 + (st["pupil"] - 0.29) * 1.4 - 0.12 * prox - 0.1 * self.glitch
         self.pupil += (max(0.16, min(0.5, want)) - self.pupil) * min(1.0, dt * 8)
-        # --- drag-to-morph ------------------------------------------------------
-        if st.get("drag_on") and DRAG_TO_MORPH:
-            if self.press is None:               # new grab: anchor where the cursor is now
-                self.press = (cx, cy)
-                self.grab = [(cx - self.width / 2) / self.S - self.drag[0],
-                             (cy - self.height / 2) / self.S - self.drag[1]]
-                self.press = (cx - self.drag[0] * self.S, cy - self.drag[1] * self.S)
-            tx, ty2 = (cx - self.press[0]) / self.S, (cy - self.press[1]) / self.S
-            m = math.hypot(tx, ty2)
-            lim = DRAG_RADIUS * 0.82                 # past this the warp would fold over
-            if m > lim:
-                tx, ty2 = tx * lim / m, ty2 * lim / m
-            f = 1 - math.exp(-dt * 30)
-            self.drag[0] += (tx - self.drag[0]) * f
-            self.drag[1] += (ty2 - self.drag[1]) * f
-            self.dvel = [0.0, 0.0]
-        else:
-            self.press = None
-            for i in (0, 1):                     # underdamped spring: jelly wobble home
-                self.dvel[i] += (-self.drag[i] * 160.0 - self.dvel[i] * 7.0) * dt
-                self.drag[i] += self.dvel[i] * dt
+        self.edit(st, cx, cy, dt)
         lx = max(-1.0, min(1.0, (cx - e.cx) / self.S))
         ly = max(-1.0, min(1.0, (cy - e.cy) / self.S))
         return dict(gaze=(self.yaw, self.pitch), open=min(1.1, st["open"][0]), pupil=self.pupil,
                     glitch=self.glitch, light=(lx, ly), lit=st["light"][0][2], time=st["time"],
-                    grab=tuple(self.grab), drag=tuple(self.drag))
+                    shape=self.shape, edit=(self.edit_vis, -1.0 if self.hover is None else float(self.hover)))
+
+
+def _handles(sh):
+    """Screen-space (eye units) positions of the four edit handles."""
+    (ix, iy), (ox, oy) = sh["inner"], sh["outer"]
+    cx, cy = (ix + ox) / 2, (iy + oy) / 2
+    w = max(0.2, (ox - ix) / 2)
+    sl = (oy - iy) / (2 * w)
+    zu, zl = sh["upper_peak"], sh["lower_peak"]
+    return [(ix, iy), (ox, oy),
+            (cx + zu * w, cy - sh["upper"] + sl * zu * w),
+            (cx + zl * w, cy + sh["lower"] + sl * zl * w)]
+
+
+def _clamp(v, lo, hi):
+    return max(lo, min(hi, v))
+
+
+def _gpu_edit(self, st, cx, cy, dt):
+    """Drag the corners / lids to reshape the eye; right-click resets it."""
+    px = (cx - self.width / 2) / self.S
+    py = (cy - self.height / 2) / self.S
+    down = bool(st.get("drag_on")) and EDIT_SHAPE
+    hs = _handles(self.shape)
+    if self.active is None:
+        best, bd = None, 0.26
+        for i, (hx, hy) in enumerate(hs):
+            d = math.hypot(px - hx, py - hy)
+            if d < bd:
+                best, bd = i, d
+        self.hover = best if EDIT_SHAPE else None
+    if down and not self.was_down:
+        self.active = self.hover                 # grab only if the press landed on a handle
+    if down and self.active is not None:
+        t = self.target
+        if self.active == 0:
+            t["inner"] = [_clamp(px, -2.4, t["outer"][0] - 0.5), _clamp(py, -0.9, 1.0)]
+        elif self.active == 1:
+            t["outer"] = [_clamp(px, t["inner"][0] + 0.5, 2.4), _clamp(py, -0.9, 1.0)]
+        else:
+            (ix, iy), (ox, oy) = t["inner"], t["outer"]
+            w = max(0.2, (ox - ix) / 2)
+            sl = (oy - iy) / (2 * w)
+            dx, dy = px - (ix + ox) / 2, py - (iy + oy) / 2
+            ly = dy - sl * dx
+            peak = _clamp(dx / w, -0.7, 0.7)
+            if self.active == 2:
+                t["upper"], t["upper_peak"] = _clamp(-ly, 0.03, 0.95), peak
+            else:
+                t["lower"], t["lower_peak"] = _clamp(ly, 0.03, 0.95), peak
+    if not down and self.was_down and self.active is not None:
+        save_shape(self.target)                  # it sticks, across restarts too
+        self.active = None
+    self.was_down = down
+    if st.get("rclick") and EDIT_SHAPE:
+        self.target = default_shape()
+        forget_shape()
+        self.active = None
+    # ease the visible shape towards the target (snappy while dragging)
+    k = 1 - math.exp(-dt * (40 if self.active is not None else 12))
+    for key, v in self.target.items():
+        if isinstance(v, list):
+            self.shape[key] = [a + (b - a) * k for a, b in zip(self.shape[key], v)]
+        else:
+            self.shape[key] += (v - self.shape[key]) * k
+    near = math.hypot(px - (hs[0][0] + hs[1][0]) / 2, py - (hs[0][1] + hs[1][1]) / 2) < 2.2
+    want = 1.0 if (self.active is not None or (near and EDIT_SHAPE)) else 0.0
+    self.edit_vis += (want - self.edit_vis) * (1 - math.exp(-dt * 6))
+
+
+GpuEye.edit = _gpu_edit
 
 
 class GLRenderer:
@@ -2064,12 +2176,13 @@ class GLRenderer:
         self.glGetUniformLocation = f("glGetUniformLocation", ctypes.c_int, wt.UINT, ctypes.c_char_p)
         self.glUniform1f = f("glUniform1f", None, ctypes.c_int, ctypes.c_float)
         self.glUniform2f = f("glUniform2f", None, ctypes.c_int, ctypes.c_float, ctypes.c_float)
+        self.glUniform4f = f("glUniform4f", None, ctypes.c_int, *[ctypes.c_float] * 4)
         self.glUniform3f = f("glUniform3f", None, ctypes.c_int, ctypes.c_float, ctypes.c_float, ctypes.c_float)
         self.glUniform1i = f("glUniform1i", None, ctypes.c_int, ctypes.c_int)
         swap = opengl32.wglGetProcAddress(b"wglSwapIntervalEXT")
         if swap:
             ctypes.WINFUNCTYPE(wt.BOOL, ctypes.c_int)(swap)(0)   # we pace frames ourselves
-        self.prog = self.build(VERT_SHADER, FRAG_SHADER.replace("@DRAG_RADIUS@", "%.4f" % DRAG_RADIUS))
+        self.prog = self.build(VERT_SHADER, FRAG_SHADER)
         self.glUseProgram(self.prog)
         self.loc = {}
         self.font_atlas()
@@ -2152,8 +2265,11 @@ class GLRenderer:
         U1(self.u("uScale"), float(scale))
         U1(self.u("uTime"), float(g["time"] % 10000.0))
         U2(self.u("uGaze"), *g["gaze"])
-        U2(self.u("uGrab"), *g.get("grab", (0.0, 0.0)))
-        U2(self.u("uDrag"), *g.get("drag", (0.0, 0.0)))
+        sh = g.get("shape") or default_shape()
+        U2(self.u("uCornerI"), *sh["inner"])
+        U2(self.u("uCornerO"), *sh["outer"])
+        self.glUniform4f(self.u("uLid"), sh["upper"], sh["lower"], sh["upper_peak"], sh["lower_peak"])
+        U2(self.u("uEdit"), *g.get("edit", (0.0, -1.0)))
         U1(self.u("uOpen"), g["open"])
         U1(self.u("uPupil"), g["pupil"])
         U1(self.u("uGlitch"), g["glitch"])
@@ -2409,12 +2525,23 @@ class App:
             self.drag_ok = False
         elif not getattr(self, "drag_was_down", False):
             # decide once, at the press: was it on the desktop (or our preview)?
-            pt = wt.POINT()
-            user32.GetCursorPos(ctypes.byref(pt))
-            under = user32.GetAncestor(user32.WindowFromPoint(pt), 2)   # GA_ROOT
-            self.drag_ok = under == self.hwnd or class_name(under) in ("Progman", "WorkerW")
+            self.drag_ok = self.on_desktop()
         self.drag_was_down = down
         return self.drag_ok
+
+    def on_desktop(self):
+        """Is the cursor over the desktop (or our preview window)?"""
+        pt = wt.POINT()
+        user32.GetCursorPos(ctypes.byref(pt))
+        under = user32.GetAncestor(user32.WindowFromPoint(pt), 2)   # GA_ROOT
+        return under == self.hwnd or class_name(under) in ("Progman", "WorkerW")
+
+    def desktop_rclick(self):
+        """True on the frame the right button is pressed over the desktop."""
+        down = key_down(0x02)                        # VK_RBUTTON
+        pressed = down and not getattr(self, "rdown", False)
+        self.rdown = down
+        return pressed and self.on_desktop()
 
     # --- drawing ----------------------------------------------------------------
     def present(self, codes, layer):
@@ -2454,6 +2581,7 @@ class App:
             sx, sy = self.mx, self.my
         state = self.brain.update(now, dt, self.renderer, sx, sy, self.mw, self.desktop_click())
         state["drag_on"] = self.desktop_drag()
+        state["rclick"] = self.desktop_rclick()
         if self.gl:
             self.gl.draw(self.eye.step(state), self.eye.S)
         else:
