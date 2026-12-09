@@ -9,9 +9,9 @@ cursor, blinks, and can be grabbed and pulled around.
   (about 1 ms a frame on a laptop RTX 4050). There's a numpy/GDI CPU fallback.
 - **Hunter eyes**: a narrow almond opening with sharp corners and positive
   canthal tilt, a hooded lid, and a low, heavy brow.
-- **Reshape it yourself**: move the cursor near the eye and small rings appear
-  on the two corners and on the top and bottom lids. Drag them to make the eye
-  narrower (hunter), rounder (doe), wider, or more or less tilted. The shape
+- **Reshape it yourself**: grab the top or bottom lid anywhere along its edge
+  and drag it, or grab a corner. Make the eye narrower (hunter), rounder (doe),
+  wider, or more or less tilted. The shape
   sticks and is saved to `%APPDATA%\AsciiEyes\shape.json`. **Right-click** the
   desktop to reset it to the original.
 - **Black and white** (`noir` theme) with a dark vignette; other colour themes

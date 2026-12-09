@@ -5,8 +5,8 @@ A full-screen close-up of an eye drawn entirely in ASCII characters, rendered
 *behind your desktop icons* like Lively Wallpaper. By default it is a GPU
 (OpenGL shader) "hunter eye": a narrow almond with sharp corners and a positive
 canthal tilt under a low, heavy brow, in black and white with a dark vignette,
-running at the monitor's refresh rate. It follows the cursor and blinks. Drag
-the handles at the eye's corners and on each lid to reshape it (narrower hunter
+running at the monitor's refresh rate. It follows the cursor and blinks. Grab
+either lid anywhere along it, or a corner, and drag to reshape the eye (narrower hunter
 eyes, rounder doe eyes, more or less tilt); the shape is saved and kept across
 restarts. Right-click the desktop to reset it. Without a usable GPU it falls back to a numpy/GDI renderer.
 
@@ -1601,7 +1601,7 @@ TO_CPU_THEME = {"amethyst": "azure", "noir": "azure"}
 
 FRAG_SHADER = r"""
 #version 120
-uniform vec2 uRes, uCell, uGaze, uLight, uCornerI, uCornerO, uEdit;
+uniform vec2 uRes, uCell, uGaze, uLight, uCornerI, uCornerO;
 uniform vec4 uLid;   // upper height, lower height, upper peak, lower peak
 uniform float uScale, uTime, uOpen, uPupil, uGlitch, uGlyphs, uPupilShape, uPrism, uLit, uTilt, uMono, uVig, uHunter;
 uniform sampler2D uAtlas;
@@ -1800,19 +1800,6 @@ vec3 shadeHunter(vec2 p0, vec2 cell) {
     float ul = exp(-sq((lp.y - up + 0.006) / (0.024 + 0.014 * smoothstep(-0.4, 1.0, t)))) * corner;
     float ll = exp(-sq((lp.y - lo - 0.006) / 0.014)) * corner * 0.75;
     col *= 1.0 - 0.95 * clamp(ul + ll, 0.0, 1.0);
-    // edit handles: faint rings at the corners and lid peaks, bright when hovered
-    if (uEdit.x > 0.01) {
-        vec2 hs[4];
-        hs[0] = uCornerI; hs[1] = uCornerO;
-        hs[2] = cc + vec2(uLid.z * W, -uLid.x + sl * uLid.z * W);
-        hs[3] = cc + vec2(uLid.w * W, uLid.y + sl * uLid.w * W);
-        for (int i = 0; i < 4; i++) {
-            float hot = abs(float(i) - uEdit.y) < 0.5 ? 1.0 : 0.0;
-            float r = length(p0 - hs[i]);
-            float ring = exp(-sq((r - 0.075 - 0.03 * hot) / 0.022));
-            col = max(col, vec3(ring * uEdit.x * (0.5 + 0.5 * hot)));
-        }
-    }
     return col;
 }
 
@@ -2040,9 +2027,8 @@ class GpuEye:
         self.target = load_shape()               # the shape being edited / saved
         self.shape = json.loads(json.dumps(self.target))   # the shape on screen (eases to target)
         self.active = None                       # handle being dragged: 0 inner 1 outer 2 upper 3 lower
-        self.hover = None
+        self.grab = None
         self.was_down = False
-        self.edit_vis = 0.0
 
     def step(self, st):
         dt = st["dt"]
@@ -2069,19 +2055,31 @@ class GpuEye:
         ly = max(-1.0, min(1.0, (cy - e.cy) / self.S))
         return dict(gaze=(self.yaw, self.pitch), open=min(1.1, st["open"][0]), pupil=self.pupil,
                     glitch=self.glitch, light=(lx, ly), lit=st["light"][0][2], time=st["time"],
-                    shape=self.shape, edit=(self.edit_vis, -1.0 if self.hover is None else float(self.hover)))
+                    shape=self.shape)
 
 
-def _handles(sh):
-    """Screen-space (eye units) positions of the four edit handles."""
+def _lid_frame(sh, px, py):
+    """Cursor in the lid frame: (t along the eye -1..1, height off the corner line, w, slope)."""
     (ix, iy), (ox, oy) = sh["inner"], sh["outer"]
-    cx, cy = (ix + ox) / 2, (iy + oy) / 2
     w = max(0.2, (ox - ix) / 2)
     sl = (oy - iy) / (2 * w)
-    zu, zl = sh["upper_peak"], sh["lower_peak"]
-    return [(ix, iy), (ox, oy),
-            (cx + zu * w, cy - sh["upper"] + sl * zu * w),
-            (cx + zl * w, cy + sh["lower"] + sl * zl * w)]
+    dx, dy = px - (ix + ox) / 2, py - (iy + oy) / 2
+    return dx / w, dy - sl * dx, w, sl
+
+
+def _skew(t, peak):
+    return _clamp((t - peak) / (1 + peak if t < peak else 1 - peak), -1.0, 1.0)
+
+
+def _upper_f(t, peak):                           # same curves as the shader
+    u = _skew(t, peak)
+    a = abs(u)
+    return max(0.0, 1 - a ** 1.6) ** 1.45 if u < 0 else max(0.0, 1 - a ** 2.2) ** 1.35
+
+
+def _lower_f(t, peak):
+    u = _skew(t, peak)
+    return max(0.0, 1 - u * u) ** 1.35
 
 
 def _clamp(v, lo, hi):
@@ -2089,20 +2087,30 @@ def _clamp(v, lo, hi):
 
 
 def _gpu_edit(self, st, cx, cy, dt):
-    """Drag the corners / lids to reshape the eye; right-click resets it."""
+    """Grab the eye anywhere along a lid (or at a corner) and drag to reshape it.
+    The shape sticks; right-click resets it."""
     px = (cx - self.width / 2) / self.S
     py = (cy - self.height / 2) / self.S
     down = bool(st.get("drag_on")) and EDIT_SHAPE
-    hs = _handles(self.shape)
-    if self.active is None:
-        best, bd = None, 0.26
-        for i, (hx, hy) in enumerate(hs):
-            d = math.hypot(px - hx, py - hy)
-            if d < bd:
-                best, bd = i, d
-        self.hover = best if EDIT_SHAPE else None
-    if down and not self.was_down:
-        self.active = self.hover                 # grab only if the press landed on a handle
+    if down and not self.was_down:               # a press: what part of the eye is under it?
+        sh = self.shape
+        t, ly, w, sl = _lid_frame(sh, px, py)
+        reach = 0.16                             # how close to a lid line counts (eye units)
+        self.active = None
+        di = math.hypot(px - sh["inner"][0], py - sh["inner"][1])
+        do = math.hypot(px - sh["outer"][0], py - sh["outer"][1])
+        if min(di, do) < 0.3 and abs(t) > 0.75:
+            self.active = 0 if di < do else 1
+        elif abs(t) <= 1.0:
+            up = -sh["upper"] * _upper_f(t, sh["upper_peak"])
+            lo = sh["lower"] * _lower_f(t, sh["lower_peak"])
+            du, dl = abs(ly - up), abs(ly - lo)
+            if min(du, dl) < reach:
+                self.active = 2 if du <= dl else 3
+                peak = sh["upper_peak"] if self.active == 2 else sh["lower_peak"]
+                f = (_upper_f if self.active == 2 else _lower_f)(t, peak)
+                # remember where along the lid it was grabbed
+                self.grab = (px, peak, max(0.3, f))
     if down and self.active is not None:
         t = self.target
         if self.active == 0:
@@ -2110,16 +2118,15 @@ def _gpu_edit(self, st, cx, cy, dt):
         elif self.active == 1:
             t["outer"] = [_clamp(px, t["inner"][0] + 0.5, 2.4), _clamp(py, -0.9, 1.0)]
         else:
-            (ix, iy), (ox, oy) = t["inner"], t["outer"]
-            w = max(0.2, (ox - ix) / 2)
-            sl = (oy - iy) / (2 * w)
-            dx, dy = px - (ix + ox) / 2, py - (iy + oy) / 2
-            ly = dy - sl * dx
-            peak = _clamp(dx / w, -0.7, 0.7)
+            # the grabbed point follows the cursor: sideways slides the lid's
+            # high point, up/down sets how far the lid opens
+            gx, peak0, f = self.grab
+            _, ly, w, _ = _lid_frame(t, px, py)
+            peak = _clamp(peak0 + (px - gx) / w, -0.7, 0.7)
             if self.active == 2:
-                t["upper"], t["upper_peak"] = _clamp(-ly, 0.03, 0.95), peak
+                t["upper"], t["upper_peak"] = _clamp(-ly / f, 0.03, 0.95), peak
             else:
-                t["lower"], t["lower_peak"] = _clamp(ly, 0.03, 0.95), peak
+                t["lower"], t["lower_peak"] = _clamp(ly / f, 0.03, 0.95), peak
     if not down and self.was_down and self.active is not None:
         save_shape(self.target)                  # it sticks, across restarts too
         self.active = None
@@ -2135,9 +2142,6 @@ def _gpu_edit(self, st, cx, cy, dt):
             self.shape[key] = [a + (b - a) * k for a, b in zip(self.shape[key], v)]
         else:
             self.shape[key] += (v - self.shape[key]) * k
-    near = math.hypot(px - (hs[0][0] + hs[1][0]) / 2, py - (hs[0][1] + hs[1][1]) / 2) < 2.2
-    want = 1.0 if (self.active is not None or (near and EDIT_SHAPE)) else 0.0
-    self.edit_vis += (want - self.edit_vis) * (1 - math.exp(-dt * 6))
 
 
 GpuEye.edit = _gpu_edit
@@ -2269,7 +2273,6 @@ class GLRenderer:
         U2(self.u("uCornerI"), *sh["inner"])
         U2(self.u("uCornerO"), *sh["outer"])
         self.glUniform4f(self.u("uLid"), sh["upper"], sh["lower"], sh["upper_peak"], sh["lower_peak"])
-        U2(self.u("uEdit"), *g.get("edit", (0.0, -1.0)))
         U1(self.u("uOpen"), g["open"])
         U1(self.u("uPupil"), g["pupil"])
         U1(self.u("uGlitch"), g["glitch"])
