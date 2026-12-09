@@ -1631,9 +1631,10 @@ def code_texture():
     title = "ascii_eyes.py"
     arr[0, :len(title), 0] = np.frombuffer(title.encode(), np.uint8)
     for y, ln in enumerate(lines, 1):
-        ln = ln[:CODE_TEX_W]
+        ln = ln[:CODE_TEX_W - 1]
         raw = np.frombuffer(ln.encode("ascii", "replace"), np.uint8)
         arr[y, :len(raw), 0] = raw
+        arr[y, CODE_TEX_W - 1, 0] = len(raw)      # last column: the line's length (for typing)
         for m in _CODE_TOKEN.finditer(ln):       # tiny syntax highlighter
             if m.group(1):
                 cls = 2
@@ -1659,7 +1660,7 @@ PUPILS = ["Theme default", "Round", "Star", "Slit"]
 def default_settings():
     return {"colors": {}, "mono": None, "pupil": None, "vignette": VIGNETTE, "eye_scale": 1.0,
             "gaze_speed": GAZE_SPEED, "fps": GPU_FPS, "hunter": HUNTER_EYES, "show_plus": True,
-            "shape_reset": 0, "code_window": "Off", "code_speed": 8.0}
+            "shape_reset": 0, "code_window": "Off", "code_speed": 3.0}
 
 
 def settings_file():
@@ -2033,63 +2034,32 @@ vec3 codeInk(float cls) {
     return c;
 }
 
-vec3 codeWindow(vec2 fc, vec3 outc, float eyeLum) {
-    float nl = max(1.0, uCodeSize.y - 1.0);
-    if (uCodeMode > 3.5) {                      // everywhere: code behind the eye
-        if (eyeLum >= 0.035) return outc;
-        float cx = floor(fc.x / uCell.x);
-        float blk = floor(cx / 96.0);           // columns of code, each its own speed
-        float spd = uCodeSpeed * (0.6 + 0.8 * hash(vec2(blk, 3.1)));
-        float fy = fc.y + uTime * spd * uCell.y + floor(hash(vec2(blk, 7.7)) * nl) * uCell.y;
-        float line = mod(floor(fy / uCell.y), nl) + 1.0;
-        vec2 lc = vec2(fract(fc.x / uCell.x), fract(fy / uCell.y));
-        vec2 ch = codeAt(mod(cx, 96.0) - 2.0, line);
-        vec2 vq = (fc / uRes - 0.5) * vec2(1.0, 1.25);
-        float fade = 1.0 - uVig * smoothstep(0.22, 0.78, length(vq));
-        return outc + codeInk(ch.y) * codeGlyph(ch.x, lc) * 0.34 * fade;
-    }
+vec3 codeWindow(vec2 fc, vec3 outc) {
+    // a frameless terminal: the source is typed out line by line at ~20%
+    // opacity over the eye, and scrolls up a line as each one finishes
     if (fc.x < uCodeRect.x || fc.x >= uCodeRect.z || fc.y < uCodeRect.y || fc.y >= uCodeRect.w) return outc;
+    float nl = max(1.0, uCodeSize.y - 1.0);
     vec2 rc = floor((fc - uCodeRect.xy) / uCell);
     vec2 lc = fract((fc - uCodeRect.xy) / uCell);
-    float cols = floor((uCodeRect.z - uCodeRect.x) / uCell.x + 0.5);
     float rows = floor((uCodeRect.w - uCodeRect.y) / uCell.y + 0.5);
-    vec3 frame = cSclera * 0.6;
-    if (uMono > 0.5) frame = vec3(dot(frame, vec3(0.299, 0.587, 0.114)));
-    vec3 ink = frame;
-    float code = 32.0;
-    bool ex = rc.x == 0.0 || rc.x == cols - 1.0;
-    bool ey = rc.y == 0.0 || rc.y == 2.0 || rc.y == rows - 1.0;
-    if (ex && ey) code = 43.0;                  // +
-    else if (ey) code = 45.0;                   // -
-    else if (ex) code = 124.0;                  // |
-    else if (rc.y == 1.0) {                     // title bar: [ name ]       o o o
-        code = codeAt(rc.x - 3.0, 0.0).x;
-        if (rc.x == 1.0) code = 91.0;
-        if (rc.x == 17.0) code = 93.0;
-        if (rc.x > 17.0) code = 32.0;
-        float d = rc.x - (cols - 9.0);
-        if (d >= 0.0 && d <= 6.0 && mod(d, 3.0) == 0.0) code = 111.0;
-        ink = cHi * 0.9;
-    } else {                                    // scrolling source, with line numbers
-        float fy = fc.y - (uCodeRect.y + 3.0 * uCell.y) + uTime * uCodeSpeed * uCell.y;
-        float line = mod(floor(fy / uCell.y), nl) + 1.0;
-        lc.y = fract(fy / uCell.y);
-        if (rc.x <= 5.0) {
-            float k = 5.0 - rc.x;               // digit position from the right
-            float p10 = pow(10.0, k);
-            if (rc.x >= 1.0 && (line >= p10 || k == 0.0))
-                code = 48.0 + mod(floor(line / p10 + 0.0001), 10.0);
-            ink = frame * 0.55;
-        } else {
-            vec2 ch = codeAt(rc.x - 7.0, line);
-            code = ch.x;
-            ink = codeInk(ch.y);
-        }
-        // fade the lines in and out at the top and bottom of the window
-        float yy = (rc.y - 3.0) / max(1.0, rows - 4.0);
-        ink *= smoothstep(0.0, 0.06, yy) * smoothstep(1.0, 0.94, yy);
+    float tl = uTime * uCodeSpeed;              // lines typed so far
+    float cur = floor(tl);
+    float back = rows - 1.0 - rc.y;             // 0 = the line being typed (bottom row)
+    float line = mod(cur - back, nl) + 1.0;
+    vec2 ch = codeAt(rc.x, line);
+    float len = codeAt(uCodeSize.x - 1.0, line).x;
+    float a = 0.2;
+    float glyph = codeGlyph(ch.x, lc);
+    if (back == 0.0) {
+        float typed = floor(min(1.0, fract(tl) * 1.35) * (len + 1.0));   // then a short pause
+        if (rc.x >= typed) glyph = 0.0;
+        // blinking block cursor just after the last typed character
+        if (rc.x == min(typed, len) && fract(uTime * 1.8) < 0.6) { glyph = 1.0; ch.y = 0.0; a = 0.28; }
     }
-    return cBg * 0.4 + ink * codeGlyph(code, lc);
+    if (rc.x >= len && !(back == 0.0 && a > 0.2)) glyph = 0.0;
+    // older lines fade out towards the top
+    float fadeTop = smoothstep(0.0, 0.35, rc.y / max(1.0, rows));
+    return outc + codeInk(ch.y) * glyph * a * fadeTop;
 }
 
 void main() {
@@ -2115,7 +2085,7 @@ void main() {
     float m = texture2D(uAtlas, vec2((gi + local.x) / uGlyphs, local.y)).r;
     vec3 ink = col / max(lum, 0.001) * clamp(0.22 + lum * 1.5, 0.0, 1.25);
     vec3 outc = cBg * (1.0 - uVig * 0.5) + ink * m;
-    if (uCodeMode > 0.5) outc = codeWindow(fc, outc, gi > 0.0 ? lum : 0.0);
+    if (uCodeMode > 0.5) outc = codeWindow(fc, outc);
     if (uPlus.z > 0.0) {                         // the + settings button, top left
         vec2 q = fc - uPlus.xy;
         float r = uPlus.z, L = length(q);
@@ -2503,7 +2473,7 @@ class GLRenderer:
         x0 = {1: 3, 2: cols - pw - 3, 3: (cols - pw) // 2}.get(mode, 0)
         y0, y1 = round(rows * 0.09), rows - round(rows * 0.09)
         if mode == 4:
-            x0, pw, y0, y1 = 0, cols, 0, rows
+            x0, pw = 4, cols - 8
         self.glUniform4f(self.u("uCodeRect"), x0 * self.cw, y0 * self.ch, (x0 + pw) * self.cw, y1 * self.ch)
         self.glUniform1f(self.u("uCodeMode"), float(mode))
         try:
@@ -3181,7 +3151,7 @@ def run_settings():
     code_box.bind("<<ComboboxSelected>>", code_changed)
     sliders["code_speed"] = slider("Scroll speed", "code_speed", 1, 40, lambda v: f"{v:.0f} lines/s",
                                    to_val=lambda v: round(v))
-    ttk.Label(body, text="Scrolls this program's own source code. Everywhere puts it behind the eye.",
+    ttk.Label(body, text="Types out this program's own source, faintly, like a terminal.",
               style="Dim.TLabel").grid(row=row[0], column=0, columnspan=4, sticky="w")
     row[0] += 1
 

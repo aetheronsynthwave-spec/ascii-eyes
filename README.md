@@ -19,8 +19,9 @@ cursor, blinks, and can be grabbed and pulled around.
   - theme, pupil shape, black and white, hunter or classic eye
   - every colour (background, skin, eye white, veins, iris, highlights...)
   - eye size, vignette, follow speed, frame rate
-  - a scrolling code window (its own source, syntax-highlighted) on the left,
-    right or middle, or everywhere behind the eye, with a scroll speed
+  - terminal-style code: its own source typed out line by line at about 20%
+    opacity over the left, right or middle of the screen, or everywhere, with
+    no window around it
   - reset eye shape, start with Windows, show or hide the +, turn it off
 
   Changes apply live and are saved in `%APPDATA%\AsciiEyes\settings.json`.
