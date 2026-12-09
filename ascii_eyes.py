@@ -1715,7 +1715,8 @@ uniform vec4 uPlus;  // settings button: centre x, y (pixels), radius, hover
 uniform vec4 uCodeRect;          // code window, pixels (x0, y0, x1, y1), y down
 uniform vec2 uCodeSize;          // code texture: characters per line, lines
 uniform float uCodeMode, uCodeSpeed;   // 0 off 1 left 2 right 3 middle 4 everywhere; lines/s
-uniform sampler2D uAscii, uCode;
+uniform sampler2D uAscii, uCode, uCells;
+uniform vec2 uGrid;               // character cells across, down (pass 2)
 uniform float uScale, uTime, uOpen, uPupil, uGlitch, uGlyphs, uPupilShape, uPrism, uLit, uTilt, uMono, uVig, uHunter;
 uniform sampler2D uAtlas;
 uniform vec3 cBg, cSkin, cSclera, cVein, cDeep, cIris, cHi, cGlint;
@@ -2062,10 +2063,10 @@ vec3 codeWindow(vec2 fc, vec3 outc) {
     return outc + codeInk(ch.y) * glyph * a * fadeTop;
 }
 
-void main() {
-    vec2 fc = vec2(gl_FragCoord.x, uRes.y - gl_FragCoord.y);
-    vec2 cell = floor(fc / uCell);
-    vec2 local = fract(fc / uCell);
+// Two passes: (1) shade the eye once per character cell into a small
+// texture; (2) per pixel, stamp each cell's glyph. Pass 1 is the expensive
+// one and now runs ~50x fewer times than if every pixel shaded the eye.
+vec4 cellInk(vec2 cell) {                       // rgb = ink colour, a = glyph index
     vec2 sc = cell;
     if (uGlitch > 0.01) {                       // ink glitch: tear some rows sideways
         float fr = floor(uTime * 24.0);
@@ -2076,17 +2077,36 @@ void main() {
     vec3 col = shade(p, sc);
     if (uMono > 0.5) col = vec3(dot(col, vec3(0.299, 0.587, 0.114)) * 1.08);   // black & white
     // dark vignette: fade towards the screen edges and corners
-    vec2 vq = (fc / uRes - 0.5) * vec2(1.0, 1.25);
+    vec2 vq = ((cell + 0.5) * uCell / uRes - 0.5) * vec2(1.0, 1.25);
     col *= 1.0 - uVig * smoothstep(0.22, 0.78, length(vq));
     float lum = max(col.r, max(col.g, col.b));
     float d = (hash(cell + 0.71) - 0.5) * 1.3;
     float gi = clamp(floor(pow(lum, 0.8) * 1.15 * (uGlyphs - 1.0) + d + 0.5), 1.0, uGlyphs - 1.0);
     if (lum < 0.035) gi = 0.0;
-    float m = texture2D(uAtlas, vec2((gi + local.x) / uGlyphs, local.y)).r;
     vec3 ink = col / max(lum, 0.001) * clamp(0.22 + lum * 1.5, 0.0, 1.25);
-    vec3 outc = cBg * (1.0 - uVig * 0.5) + ink * m;
+    return vec4(ink, gi);
+}
+
+#ifdef PASS_CELL
+void main() {                                   // one fragment = one character cell
+    vec4 c = cellInk(floor(gl_FragCoord.xy));
+    gl_FragColor = vec4(c.rgb / 1.25, c.a / 255.0);
+}
+#else
+void main() {
+    vec2 fc = vec2(gl_FragCoord.x, uRes.y - gl_FragCoord.y);
+    vec2 cell = floor(fc / uCell);
+    vec2 local = fract(fc / uCell);
+#ifdef PASS_STAMP
+    vec4 t = texture2D(uCells, (cell + 0.5) / uGrid);
+    vec4 c = vec4(t.rgb * 1.25, floor(t.a * 255.0 + 0.5));
+#else
+    vec4 c = cellInk(cell);                     // single pass (no framebuffer support)
+#endif
+    float m = c.a > 0.5 ? texture2D(uAtlas, vec2((c.a + local.x) / uGlyphs, local.y)).r : 0.0;
+    vec3 outc = cBg * (1.0 - uVig * 0.5) + c.rgb * m;
     if (uCodeMode > 0.5) outc = codeWindow(fc, outc);
-    if (uPlus.z > 0.0) {                         // the + settings button, top left
+    if (uPlus.z > 0.0 && max(abs(fc.x - uPlus.x), abs(fc.y - uPlus.y)) < uPlus.z + 3.0) {   // the + button, top left
         vec2 q = fc - uPlus.xy;
         float r = uPlus.z, L = length(q);
         float ring = 1.0 - smoothstep(0.5, 1.5, abs(L - r));
@@ -2100,6 +2120,7 @@ void main() {
     }
     gl_FragColor = vec4(outc, 1.0);
 }
+#endif
 """
 
 VERT_SHADER = """
@@ -2136,6 +2157,10 @@ opengl32.glViewport.argtypes = [ctypes.c_int] * 4
 opengl32.glBegin.argtypes = [wt.UINT]
 opengl32.glVertex2f.argtypes = [ctypes.c_float] * 2
 opengl32.glGenTextures.argtypes = [ctypes.c_int, ctypes.POINTER(wt.UINT)]
+opengl32.glGenLists.restype = wt.UINT
+opengl32.glGenLists.argtypes = [ctypes.c_int]
+opengl32.glNewList.argtypes = [wt.UINT, wt.UINT]
+opengl32.glCallList.argtypes = [wt.UINT]
 opengl32.glBindTexture.argtypes = [wt.UINT, wt.UINT]
 opengl32.glTexParameteri.argtypes = [wt.UINT, wt.UINT, ctypes.c_int]
 opengl32.glPixelStorei.argtypes = [wt.UINT, ctypes.c_int]
@@ -2365,14 +2390,85 @@ class GLRenderer:
         swap = opengl32.wglGetProcAddress(b"wglSwapIntervalEXT")
         if swap:
             ctypes.WINFUNCTYPE(wt.BOOL, ctypes.c_int)(swap)(0)   # we pace frames ourselves
-        self.prog = self.build(VERT_SHADER, FRAG_SHADER)
-        self.glUseProgram(self.prog)
-        self.loc = {}
+        self.loc, self.cur = {}, None
+        self.two_pass = False
+        self.vsync = False                       # True: pace frames on the compositor (DwmFlush)
+        try:
+            self.setup_two_pass()
+        except Exception as exc:                  # no framebuffer objects: one (slower) pass
+            print("two-pass rendering unavailable:", exc)
+            self.p1 = self.p2 = self.build(VERT_SHADER, FRAG_SHADER)
+        self.progs = [self.p1] if self.p1 == self.p2 else [self.p1, self.p2]
+        self.prog = self.p1
+        self.quad = opengl32.glGenLists(1)       # the full-screen quad, recorded once
+        opengl32.glNewList(self.quad, 0x1300)    # GL_COMPILE
+        opengl32.glBegin(GL_QUADS)
+        for x, y in ((-1, -1), (1, -1), (1, 1), (-1, 1)):
+            opengl32.glVertex2f(x, y)
+        opengl32.glEnd()
+        opengl32.glEndList()
         self.font_atlas()
-        self.glUniform1f(self.u("uTilt"), CANTHAL_TILT)
-        self.glUniform1f(self.u("uVig"), VIGNETTE)
-        self.glUniform1f(self.u("uHunter"), 1.0 if HUNTER_EYES else 0.0)
+        self.all(self.glUniform2f, "uRes", float(self.w), float(self.h))
+        self.all(self.glUniform2f, "uCell", float(self.cw), float(self.ch))
+        self.all(self.glUniform1f, "uTilt", CANTHAL_TILT)
+        self.all(self.glUniform1f, "uVig", VIGNETTE)
+        self.all(self.glUniform1f, "uHunter", 1.0 if HUNTER_EYES else 0.0)
         self.set_theme("amethyst")
+
+    def setup_two_pass(self):
+        f = self.fn
+        self.glGenFramebuffers = f("glGenFramebuffers", None, ctypes.c_int, ctypes.POINTER(wt.UINT))
+        self.glBindFramebuffer = f("glBindFramebuffer", None, wt.UINT, wt.UINT)
+        self.glFramebufferTexture2D = f("glFramebufferTexture2D", None, wt.UINT, wt.UINT, wt.UINT, wt.UINT, ctypes.c_int)
+        self.glCheckFramebufferStatus = f("glCheckFramebufferStatus", wt.UINT, wt.UINT)
+        head, rest = FRAG_SHADER.split("\n", 2)[1], FRAG_SHADER.split("\n", 2)[2]
+        self.p1 = self.build(VERT_SHADER, "\n" + head + "\n#define PASS_CELL\n" + rest)
+        self.p2 = self.build(VERT_SHADER, "\n" + head + "\n#define PASS_STAMP\n" + rest)
+        self.two_pass = True
+
+    def make_cell_target(self):
+        """The small texture pass 1 renders into: one texel per character cell."""
+        self.cols, self.rows = -(-self.w // self.cw), -(-self.h // self.ch)
+        active = self.fn("glActiveTexture", None, wt.UINT)
+        active(0x84C0 + 3)
+        t = wt.UINT()
+        opengl32.glGenTextures(1, ctypes.byref(t))
+        opengl32.glBindTexture(GL_TEXTURE_2D, t.value)
+        opengl32.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST)
+        opengl32.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST)
+        opengl32.glTexImage2D(GL_TEXTURE_2D, 0, 0x8058, self.cols, self.rows, 0,   # RGBA8
+                              0x1908, GL_UNSIGNED_BYTE, None)                       # GL_RGBA
+        active(0x84C0)
+        fb = wt.UINT()
+        self.glGenFramebuffers(1, ctypes.byref(fb))
+        self.fbo = fb.value
+        self.glBindFramebuffer(0x8D40, self.fbo)                                    # GL_FRAMEBUFFER
+        self.glFramebufferTexture2D(0x8D40, 0x8CE0, GL_TEXTURE_2D, t.value, 0)      # COLOR_ATTACHMENT0
+        ok = self.glCheckFramebufferStatus(0x8D40) == 0x8CD5                         # COMPLETE
+        self.glBindFramebuffer(0x8D40, 0)
+        if not ok:
+            raise RuntimeError("framebuffer incomplete")
+        self.all(self.glUniform1i, "uCells", 3)
+        self.all(self.glUniform2f, "uGrid", float(self.cols), float(self.rows))
+
+    def use(self, prog):
+        if self.cur != prog:
+            self.glUseProgram(prog)
+            self.cur = prog
+
+    def loc_of(self, prog, name):
+        key = (prog, name)
+        if key not in self.loc:
+            self.loc[key] = self.glGetUniformLocation(prog, name.encode())
+        return self.loc[key]
+
+    def all(self, fn, name, *vals):
+        """Set a uniform on every program that uses it (for rare changes)."""
+        for p in self.progs:
+            loc = self.loc_of(p, name)
+            if loc >= 0:
+                self.use(p)
+                fn(loc, *vals)
 
     def fn(self, name, restype, *argtypes):
         addr = opengl32.wglGetProcAddress(name.encode())
@@ -2404,9 +2500,8 @@ class GLRenderer:
         return prog
 
     def u(self, name):
-        if name not in self.loc:
-            self.loc[name] = self.glGetUniformLocation(self.prog, name.encode())
-        return self.loc[name]
+        """Uniform location in the program currently in use."""
+        return self.loc_of(self.cur, name)
 
     def font_atlas(self):
         global FONT_SIZE
@@ -2416,6 +2511,14 @@ class GLRenderer:
         finally:
             FONT_SIZE = saved
         self.cw, self.ch = cw, ch
+        if self.two_pass:
+            try:
+                self.make_cell_target()
+            except Exception as exc:
+                print("two-pass rendering unavailable:", exc)
+                self.two_pass = False
+                self.p1 = self.p2 = self.build(VERT_SHADER, FRAG_SHADER)
+                self.progs = [self.p1]
         idx = [ord(c) - 32 for c in GPU_RAMP]
         atlas = np.concatenate([masks[i] for i in idx], axis=1)            # (ch, n*cw)
         atlas = np.ascontiguousarray(np.clip(atlas * 255 + 0.5, 0, 255).astype(np.uint8))
@@ -2428,8 +2531,8 @@ class GLRenderer:
         opengl32.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST)
         opengl32.glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE, atlas.shape[1], atlas.shape[0], 0,
                               GL_LUMINANCE, GL_UNSIGNED_BYTE, atlas.ctypes.data)
-        self.glUniform1i(self.u("uAtlas"), 0)
-        self.glUniform1f(self.u("uGlyphs"), float(len(GPU_RAMP)))
+        self.all(self.glUniform1i, "uAtlas", 0)
+        self.all(self.glUniform1f, "uGlyphs", float(len(GPU_RAMP)))
         # the code window: a full ASCII font, and the source text to scroll
         full = np.concatenate(list(masks), axis=1)                       # (ch, 96*cw)
         full = np.ascontiguousarray(np.clip(full * 255 + 0.5, 0, 255).astype(np.uint8))
@@ -2446,23 +2549,23 @@ class GLRenderer:
             opengl32.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST)
             opengl32.glTexImage2D(GL_TEXTURE_2D, 0, fmt, img.shape[1], img.shape[0], 0,
                                   fmt, GL_UNSIGNED_BYTE, img.ctypes.data)
-            self.glUniform1i(self.u(name), unit)
+            self.all(self.glUniform1i, name, unit)
         active(0x84C0)
-        self.glUniform2f(self.u("uCodeSize"), float(CODE_TEX_W), float(self.code_lines))
+        self.all(self.glUniform2f, "uCodeSize", float(CODE_TEX_W), float(self.code_lines))
         self.code_mode = 0
 
     def set_theme(self, name, st=None):
         t = effective_theme(name, st)
         for key, uname in (("bg", "cBg"), ("skin", "cSkin"), ("sclera", "cSclera"), ("vein", "cVein"),
                            ("deep", "cDeep"), ("iris", "cIris"), ("hi", "cHi"), ("glint", "cGlint")):
-            self.glUniform3f(self.u(uname), *_rgb(t[key]))
-        self.glUniform1f(self.u("uPupilShape"), float(t["pupil"]))
-        self.glUniform1f(self.u("uPrism"), float(t["prism"]))
-        self.glUniform1f(self.u("uMono"), float(t.get("mono", 0)))
+            self.all(self.glUniform3f, uname, *_rgb(t[key]))
+        self.all(self.glUniform1f, "uPupilShape", float(t["pupil"]))
+        self.all(self.glUniform1f, "uPrism", float(t["prism"]))
+        self.all(self.glUniform1f, "uMono", float(t.get("mono", 0)))
         if st:
             self.set_code(st)
-            self.glUniform1f(self.u("uVig"), float(st.get("vignette", VIGNETTE)))
-            self.glUniform1f(self.u("uHunter"), 1.0 if st.get("hunter", HUNTER_EYES) else 0.0)
+            self.all(self.glUniform1f, "uVig", float(st.get("vignette", VIGNETTE)))
+            self.all(self.glUniform1f, "uHunter", 1.0 if st.get("hunter", HUNTER_EYES) else 0.0)
 
     def set_code(self, st):
         """Place the scrolling code window (in whole character cells)."""
@@ -2474,37 +2577,53 @@ class GLRenderer:
         y0, y1 = round(rows * 0.09), rows - round(rows * 0.09)
         if mode == 4:
             x0, pw = 4, cols - 8
-        self.glUniform4f(self.u("uCodeRect"), x0 * self.cw, y0 * self.ch, (x0 + pw) * self.cw, y1 * self.ch)
-        self.glUniform1f(self.u("uCodeMode"), float(mode))
+        self.all(self.glUniform4f, "uCodeRect", x0 * self.cw, y0 * self.ch, (x0 + pw) * self.cw, y1 * self.ch)
+        self.all(self.glUniform1f, "uCodeMode", float(mode))
         try:
             speed = max(0.5, min(80.0, float(st.get("code_speed", 8.0))))
         except (TypeError, ValueError):
             speed = 8.0
-        self.glUniform1f(self.u("uCodeSpeed"), speed)
+        self.all(self.glUniform1f, "uCodeSpeed", speed)
 
     def draw(self, g, scale, swap=True):
-        U1, U2 = self.glUniform1f, self.glUniform2f
-        opengl32.glViewport(0, 0, self.w, self.h)
-        U2(self.u("uRes"), float(self.w), float(self.h))
-        U2(self.u("uCell"), float(self.cw), float(self.ch))
-        U1(self.u("uScale"), float(scale))
-        U1(self.u("uTime"), float(g["time"] % 10000.0))
-        U2(self.u("uGaze"), *g["gaze"])
+        U1, U2, U4 = self.glUniform1f, self.glUniform2f, self.glUniform4f
+        u = self.u
+        t = float(g["time"] % 10000.0)
         sh = g.get("shape") or default_shape()
-        U2(self.u("uCornerI"), *sh["inner"])
-        U2(self.u("uCornerO"), *sh["outer"])
-        self.glUniform4f(self.u("uLid"), sh["upper"], sh["lower"], sh["upper_peak"], sh["lower_peak"])
-        self.glUniform4f(self.u("uPlus"), *g.get("plus", (0.0, 0.0, 0.0, 0.0)))
-        U1(self.u("uOpen"), g["open"])
-        U1(self.u("uPupil"), g["pupil"])
-        U1(self.u("uGlitch"), g["glitch"])
-        U2(self.u("uLight"), *g["light"])
-        U1(self.u("uLit"), g["lit"])
-        opengl32.glBegin(GL_QUADS)
-        for x, y in ((-1, -1), (1, -1), (1, 1), (-1, 1)):
-            opengl32.glVertex2f(x, y)
-        opengl32.glEnd()
+        # pass 1: shade the eye, one fragment per character cell
+        self.use(self.p1)
+        if self.two_pass:
+            self.glBindFramebuffer(0x8D40, self.fbo)
+            opengl32.glViewport(0, 0, self.cols, self.rows)
+        else:
+            opengl32.glViewport(0, 0, self.w, self.h)
+        U1(u("uScale"), float(scale))
+        U1(u("uTime"), t)
+        U2(u("uGaze"), *g["gaze"])
+        U2(u("uCornerI"), *sh["inner"])
+        U2(u("uCornerO"), *sh["outer"])
+        U4(u("uLid"), sh["upper"], sh["lower"], sh["upper_peak"], sh["lower_peak"])
+        U1(u("uOpen"), g["open"])
+        U1(u("uPupil"), g["pupil"])
+        U1(u("uGlitch"), g["glitch"])
+        U2(u("uLight"), *g["light"])
+        U1(u("uLit"), g["lit"])
+        if self.two_pass:
+            opengl32.glCallList(self.quad)
+            # pass 2: stamp the glyphs at full resolution
+            self.glBindFramebuffer(0x8D40, 0)
+            opengl32.glViewport(0, 0, self.w, self.h)
+            self.use(self.p2)
+            U1(u("uTime"), t)
+        U4(u("uPlus"), *g.get("plus", (0.0, 0.0, 0.0, 0.0)))
+        opengl32.glCallList(self.quad)
         if swap:
+            if self.vsync:
+                # wait for the compositor's next refresh without spinning the
+                # CPU (blocking inside SwapBuffers busy-waits in some drivers)
+                opengl32.glFlush()
+                if dwmapi.DwmFlush() != 0:
+                    self.vsync = False
             gdi32.SwapBuffers(self.dc)
 
     def read_pixels(self):
@@ -2518,6 +2637,12 @@ class GLRenderer:
         opengl32.wglMakeCurrent(None, None)
         opengl32.wglDeleteContext(self.ctx)
         user32.ReleaseDC(self.hwnd, self.dc)
+
+
+try:
+    dwmapi = ctypes.WinDLL("dwmapi")
+except OSError:
+    dwmapi = None
 
 
 def refresh_rate():
@@ -2711,7 +2836,10 @@ class App:
         except (TypeError, ValueError):
             scale, fps = 1.0, 0
         self.eye.S = self.eye.S0 * scale
-        self.fps = max(20, min(360, fps)) if fps else (GPU_FPS or refresh_rate())
+        hz = refresh_rate()
+        self.fps = max(20, min(360, fps)) if fps else (GPU_FPS or hz)
+        # at the monitor's own rate, let the compositor pace us (smooth, ~no CPU)
+        self.gl.vsync = dwmapi is not None and self.fps >= hz - 1
         reset = st.get("shape_reset", 0)
         if getattr(self, "shape_reset_seen", None) not in (None, reset):
             self.eye.target = default_shape()      # "Reset eye shape" pressed in settings
@@ -2913,6 +3041,9 @@ class App:
                 now = time.perf_counter()
                 if wait >= 0.4:                      # paused (covered by a window)
                     nxt = now + wait
+                elif self.gl and self.gl.vsync:      # already waited for the refresh in draw()
+                    nxt = now
+                    continue
                 else:                                # fixed schedule: steady frame rate
                     period = 1.0 / self.fps          # (the frame-rate setting can change live)
                     nxt += period
